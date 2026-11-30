@@ -1,0 +1,795 @@
+"""Canvas cache worker: pull read-only data on a schedule, serve metrics.
+
+    python canvas_sync.py serve   # loop forever, metrics on CANVAS_METRICS_PORT
+    python canvas_sync.py once    # one sync, then exit
+
+The token is re-read from the mounted Secret every cycle, so rotating it
+needs no restart. A rejected token keeps the last snapshot and only
+flips the token metrics; Alertmanager tells the operator to rotate.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import datetime as dt
+import fcntl
+import hashlib
+import importlib
+import json
+import os
+import re
+import sys
+import threading
+import time
+import traceback
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import canvas_notify
+import canvas_semantic as semantic_index
+from canvas_client import CanvasAuthError, CanvasClient, CanvasHTTPError
+from canvas_data import SCHEMA, html_to_text, linked_file_ids
+
+ASSIGNMENT_KEYS = (
+    "id",
+    "name",
+    "due_at",
+    "lock_at",
+    "unlock_at",
+    "points_possible",
+    "html_url",
+    "description",
+    "submission_types",
+    "omit_from_final_grade",
+    "published",
+    "allowed_attempts",
+    "rubric",
+    "created_at",
+    "updated_at",
+)
+SUBMISSION_KEYS = (
+    "score",
+    "grade",
+    "submitted_at",
+    "graded_at",
+    "workflow_state",
+    "excused",
+    "missing",
+    "late",
+)
+SAFE_NAME = re.compile(r"[^A-Za-z0-9._ -]+")
+# Files reached through a module item or a link rather than the Files tab.
+LINKED = {"module", "linked"}
+MAX_TEXT_PAGES = 400
+MAX_PAGE_CHARS = 20_000
+_pypdf: Any = None
+
+
+def load_pypdf(deps: Path) -> Any:
+    """Import the vendored pypdf wheel after checking its pinned digest."""
+    global _pypdf
+    if _pypdf is None:
+        for dependency in json.loads((deps / "manifest.json").read_text()):
+            wheel = deps / dependency["filename"]
+            if hashlib.sha256(wheel.read_bytes()).hexdigest() != dependency["sha256"]:
+                raise RuntimeError(f"dependency digest mismatch: {wheel.name}")
+            sys.path.insert(0, str(wheel))
+        _pypdf = importlib.import_module("pypdf")
+    return _pypdf
+
+
+def extract_text(path: Path, content_type: str, deps: Path) -> list[str]:
+    """Text per page for PDFs; a single page for plain text and HTML."""
+    if content_type == "application/pdf":
+        reader = load_pypdf(deps).PdfReader(str(path))
+        return [
+            (page.extract_text() or "")[:MAX_PAGE_CHARS]
+            for page in reader.pages[:MAX_TEXT_PAGES]
+        ]
+    text = path.read_text(errors="replace")
+    if "html" in content_type:
+        text = html_to_text(text)
+    return [text[: MAX_PAGE_CHARS * 10]]
+
+
+def extractable(entry: dict[str, Any]) -> bool:
+    content_type = entry.get("content_type") or ""
+    return bool(entry.get("local_path")) and (
+        content_type == "application/pdf" or content_type.startswith("text/")
+    )
+
+
+def env(name: str, default: str) -> str:
+    return os.environ.get(name, default)
+
+
+class Config:
+    def __init__(self) -> None:
+        self.base_url = env("CANVAS_BASE_URL", "https://canvas.wisc.edu")
+        self.credentials = Path(env("CANVAS_CREDENTIALS", "/credentials"))
+        self.data = Path(env("CANVAS_DATA", "/data"))
+        self.interval = int(env("CANVAS_SYNC_INTERVAL", "1800"))
+        self.max_file_bytes = int(env("CANVAS_MAX_FILE_MB", "50")) * 2**20
+        self.files_budget = int(env("CANVAS_FILES_BUDGET_GB", "8")) * 2**30
+        self.metrics_port = int(env("CANVAS_METRICS_PORT", "9464"))
+        self.announcement_days = int(env("CANVAS_ANNOUNCEMENT_DAYS", "120"))
+        self.deps = Path(env("CANVAS_DEPS", "/deps"))
+        # Notifications are opt-in: an ntfy topic URL and a token file.
+        self.ntfy_url = env("CANVAS_NTFY_URL", "")
+        self.ntfy_token = Path(env("CANVAS_NTFY_TOKEN_FILE", "/ntfy/token"))
+        self.model = Path(env("CANVAS_MODEL", "/data/models/potion-base-8M"))
+        # Local (emptyDir) so the serve loop and a manual `once` share it.
+        self.lock = Path(env("CANVAS_LOCK", "/tmp/canvas-sync.lock"))
+
+
+def read_token(credentials: Path) -> str | None:
+    try:
+        token = (credentials / "token").read_text().strip()
+    except FileNotFoundError:
+        return None
+    return token or None
+
+
+def read_expiry(credentials: Path) -> float | None:
+    """Expiry date entered at rotation (YYYY-MM-DD), as a UTC timestamp."""
+    try:
+        text = (credentials / "expires").read_text().strip()
+    except FileNotFoundError:
+        return None
+    try:
+        day = dt.date.fromisoformat(text)
+    except ValueError:
+        return None
+    return dt.datetime(day.year, day.month, day.day, tzinfo=dt.UTC).timestamp()
+
+
+def pick(item: dict[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
+    return {key: item.get(key) for key in keys if key in item}
+
+
+def write_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(data, separators=(",", ":"), sort_keys=True))
+    temporary.replace(path)
+
+
+def _section(course: dict[str, Any], name: str, fetch: Any) -> Any:
+    """Run one per-course fetch; a 403/404 (tab hidden) is recorded, not fatal."""
+    try:
+        return fetch()
+    except CanvasHTTPError as error:
+        course.setdefault("errors", {})[name] = f"HTTP {error.status}"
+        return None
+
+
+def _score(raw: dict[str, Any]) -> dict[str, Any] | None:
+    for enrollment in raw.get("enrollments") or []:
+        if enrollment.get("type") in {"student", "StudentEnrollment"}:
+            return {
+                "current_score": enrollment.get("computed_current_score"),
+                "final_score": enrollment.get("computed_final_score"),
+                "current_grade": enrollment.get("computed_current_grade"),
+                "final_grade": enrollment.get("computed_final_grade"),
+            }
+    return None
+
+
+class Syncer:
+    def __init__(self, client: CanvasClient, config: Config, now: dt.datetime) -> None:
+        self.client = client
+        self.config = config
+        self.now = now
+        self.file_bytes = 0
+        self.downloads = 0
+        self.extracted = 0
+
+    def run(self, previous: dict[str, Any] | None) -> dict[str, Any]:
+        profile = self.client.get("/users/self/profile")
+        old = {c["id"]: c for c in (previous or {}).get("courses", [])}
+        courses = []
+        for raw in self.client.paginate(
+            "/courses",
+            {
+                "enrollment_state": "active",
+                "include[]": ["total_scores", "syllabus_body", "term"],
+            },
+        ):
+            if raw.get("access_restricted_by_date") or not raw.get("name"):
+                continue
+            courses.append(self.course(raw, old.get(raw["id"])))
+        current = {c["id"] for c in courses}
+        # Courses leave the active list when a term ends; keep their last
+        # copy so the archive outlives Canvas access.
+        for course_id, course in old.items():
+            if course_id not in current:
+                courses.append({**course, "archived": True})
+        missing = [
+            pick(
+                item,
+                ("id", "name", "due_at", "points_possible", "html_url", "course_id"),
+            )
+            for item in self.client.paginate("/users/self/missing_submissions")
+        ]
+        return {
+            "schema": SCHEMA,
+            "base_url": self.config.base_url,
+            "synced_at": self.now.isoformat(),
+            "profile": pick(profile, ("id", "name", "short_name", "primary_email")),
+            "courses": courses,
+            "missing": missing,
+        }
+
+    def course(self, raw: dict[str, Any], old: dict[str, Any] | None) -> dict[str, Any]:
+        course_id = raw["id"]
+        course: dict[str, Any] = {
+            "id": course_id,
+            "name": raw["name"],
+            "course_code": raw.get("course_code"),
+            "term": (raw.get("term") or {}).get("name"),
+            "start_at": raw.get("start_at"),
+            "end_at": raw.get("end_at"),
+            "apply_group_weights": bool(raw.get("apply_assignment_group_weights")),
+            "syllabus_html": raw.get("syllabus_body"),
+            "score": _score(raw),
+        }
+        base = f"/courses/{course_id}"
+        groups = _section(
+            course,
+            "assignments",
+            lambda: list(
+                self.client.paginate(
+                    f"{base}/assignment_groups",
+                    {"include[]": ["assignments", "submission"]},
+                )
+            ),
+        )
+        course["assignment_groups"] = [
+            {
+                **pick(group, ("id", "name", "group_weight", "position")),
+                "rules": group.get("rules") or {},
+                "assignments": [
+                    {
+                        **pick(a, ASSIGNMENT_KEYS),
+                        "submission": pick(a.get("submission") or {}, SUBMISSION_KEYS),
+                    }
+                    for a in group.get("assignments") or []
+                ],
+            }
+            for group in groups or []
+        ]
+        modules = _section(
+            course,
+            "modules",
+            lambda: list(
+                self.client.paginate(f"{base}/modules", {"include[]": "items"})
+            ),
+        )
+        course["modules"] = [
+            {
+                **pick(m, ("id", "name", "position", "unlock_at")),
+                "items": [
+                    pick(i, ("title", "type", "page_url", "content_id", "html_url"))
+                    for i in m.get("items") or []
+                ],
+            }
+            for m in modules or []
+        ]
+        course["pages"] = self.pages(course, base, (old or {}).get("pages", []))
+        start = self.now - dt.timedelta(days=self.config.announcement_days)
+        announcements = _section(
+            course,
+            "announcements",
+            lambda: list(
+                self.client.paginate(
+                    "/announcements",
+                    {
+                        "context_codes[]": f"course_{course_id}",
+                        "start_date": start.date().isoformat(),
+                    },
+                )
+            ),
+        )
+        course["announcements"] = [
+            {
+                **pick(a, ("id", "title", "posted_at", "message", "html_url")),
+                "author": (a.get("author") or {}).get("display_name"),
+            }
+            for a in announcements or []
+        ]
+        course["files"] = self.files(course, base, (old or {}).get("files", []))
+        self.module_items(course, base, old or {})
+        self.linked_files(course, base, old or {})
+        for entry in course["files"]:
+            self.ensure_text(entry)
+        course["calendar"] = self.calendar(course, course_id)
+        self.feedback(course, base)
+        return course
+
+    def calendar(self, course: dict[str, Any], course_id: int) -> list[dict[str, Any]]:
+        """Course calendar events (exams, review sessions) for the term."""
+        start = self.now - dt.timedelta(days=self.config.announcement_days)
+        events = _section(
+            course,
+            "calendar",
+            lambda: list(
+                self.client.paginate(
+                    "/calendar_events",
+                    {
+                        "type": "event",
+                        "context_codes[]": f"course_{course_id}",
+                        "start_date": start.date().isoformat(),
+                        "end_date": (self.now + dt.timedelta(days=200))
+                        .date()
+                        .isoformat(),
+                    },
+                )
+            ),
+        )
+        return [
+            pick(
+                e,
+                (
+                    "id",
+                    "title",
+                    "start_at",
+                    "end_at",
+                    "all_day",
+                    "location_name",
+                    "description",
+                    "html_url",
+                ),
+            )
+            for e in events or []
+        ]
+
+    def feedback(self, course: dict[str, Any], base: str) -> None:
+        """Attach submission comments and rubric scores to each assignment."""
+        submissions = _section(
+            course,
+            "feedback",
+            lambda: list(
+                self.client.paginate(
+                    f"{base}/students/submissions",
+                    {
+                        "student_ids[]": "self",
+                        "include[]": ["submission_comments", "rubric_assessment"],
+                    },
+                )
+            ),
+        )
+        by_assignment = {s.get("assignment_id"): s for s in submissions or []}
+        for group in course["assignment_groups"]:
+            for assignment in group["assignments"]:
+                submission = by_assignment.get(assignment.get("id"))
+                if not submission:
+                    continue
+                comments = [
+                    {
+                        "author": c.get("author_name"),
+                        "comment": c.get("comment"),
+                        "created_at": c.get("created_at"),
+                    }
+                    for c in submission.get("submission_comments") or []
+                ]
+                rubric = submission.get("rubric_assessment") or {}
+                if comments or rubric:
+                    assignment["feedback"] = {"comments": comments, "rubric": rubric}
+
+    def pages(
+        self, course: dict[str, Any], base: str, old: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        listed = _section(
+            course,
+            "pages",
+            lambda: list(self.client.paginate(f"{base}/pages", limit=300)),
+        )
+        if listed is None:
+            # Pages tab hidden: module-linked pages are refetched below.
+            return [p for p in old if p.get("source") not in LINKED]
+        bodies = {p["url"]: p for p in old if p.get("body") is not None}
+        pages = []
+        for page in listed:
+            if page.get("locked_for_user"):
+                continue
+            entry = pick(page, ("url", "title", "updated_at"))
+            cached = bodies.get(page["url"])
+            if cached and cached.get("updated_at") == page.get("updated_at"):
+                entry["body"] = cached["body"]
+            else:
+                full = _section(
+                    course,
+                    f"page:{page['url']}",
+                    lambda url=page["url"]: self.client.get(f"{base}/pages/{url}"),
+                )
+                entry["body"] = (full or {}).get("body")
+            pages.append(entry)
+        return pages
+
+    def files(
+        self, course: dict[str, Any], base: str, old: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        listed = _section(
+            course, "files", lambda: list(self.client.paginate(f"{base}/files"))
+        )
+        previous = {f["id"]: f for f in old}
+        if listed is None:
+            return [f for f in old if f.get("source") not in LINKED]
+        folders: dict[int, str] = {}
+        folder_list = _section(
+            course, "folders", lambda: list(self.client.paginate(f"{base}/folders"))
+        )
+        for folder in folder_list or []:
+            folders[folder["id"]] = folder.get("full_name") or ""
+        files = []
+        for raw in listed:
+            entry = {
+                **pick(
+                    raw, ("id", "display_name", "content-type", "size", "updated_at")
+                ),
+                "folder": folders.get(raw.get("folder_id"), ""),
+            }
+            entry["content_type"] = entry.pop("content-type", None)
+            entry["local_path"] = self.cached_file(
+                course["id"], raw, previous.get(raw["id"])
+            )
+            files.append(entry)
+        # Files removed from Canvas keep their cached copy.
+        current = {f["id"] for f in files}
+        files += [
+            f
+            for f in old
+            if f["id"] not in current
+            and f.get("local_path")
+            and f.get("source") not in LINKED
+        ]
+        return files
+
+    def module_items(
+        self, course: dict[str, Any], base: str, old: dict[str, Any]
+    ) -> None:
+        """Fetch pages and files that modules link to but the tab lists hide.
+
+        Instructors often hide the Files and Pages tabs while linking the
+        same items from modules, where students can still open them.
+        """
+        page_urls = {p["url"] for p in course["pages"]}
+        file_ids = {f["id"] for f in course["files"]}
+        old_files = {f["id"]: f for f in old.get("files", [])}
+        refused = 0
+        for module in course["modules"]:
+            for item in module["items"]:
+                if item.get("type") == "Page" and item.get("page_url") not in page_urls:
+                    url = item["page_url"]
+                    try:
+                        page = self.client.get(f"{base}/pages/{url}")
+                    except CanvasHTTPError:
+                        refused += 1
+                        continue
+                    page_urls.add(url)
+                    course["pages"].append(
+                        {
+                            **pick(page, ("url", "title", "updated_at", "body")),
+                            "source": "module",
+                        }
+                    )
+                elif (
+                    item.get("type") == "File"
+                    and item.get("content_id") not in file_ids
+                ):
+                    file_id = item["content_id"]
+                    try:
+                        raw = self.client.get(f"{base}/files/{file_id}")
+                    except CanvasHTTPError:
+                        refused += 1
+                        continue
+                    file_ids.add(file_id)
+                    entry = {
+                        **pick(raw, ("id", "display_name", "size", "updated_at")),
+                        "content_type": raw.get("content-type"),
+                        "folder": f"module: {module.get('name')}",
+                        "source": "module",
+                    }
+                    entry["local_path"] = self.cached_file(
+                        course["id"], raw, old_files.get(file_id)
+                    )
+                    course["files"].append(entry)
+        # A module file that became unreachable keeps its cached copy.
+        course["files"] += [
+            f
+            for f in old.get("files", [])
+            if f.get("source") == "module"
+            and f["id"] not in file_ids
+            and f.get("local_path")
+        ]
+        if refused:
+            course.setdefault("errors", {})["module items"] = (
+                f"{refused} not accessible"
+            )
+
+    def linked_files(
+        self, course: dict[str, Any], base: str, old: dict[str, Any]
+    ) -> None:
+        """Fetch Canvas files the syllabus, pages or assignments link to.
+
+        A syllabus is often a one-line link to a PDF in a hidden Files tab.
+        """
+        sources = [("syllabus", course.get("syllabus_html"))]
+        sources += [(f"page {p.get('title')}", p.get("body")) for p in course["pages"]]
+        sources += [
+            (f"assignment {a.get('name')}", a.get("description"))
+            for g in course["assignment_groups"]
+            for a in g["assignments"]
+        ]
+        file_ids = {f["id"] for f in course["files"]}
+        old_files = {f["id"]: f for f in old.get("files", [])}
+        refused = 0
+        for label, markup in sources:
+            for file_id in linked_file_ids(markup):
+                if file_id in file_ids:
+                    continue
+                file_ids.add(file_id)
+                try:
+                    raw = self.client.get(f"{base}/files/{file_id}")
+                except CanvasHTTPError:
+                    refused += 1
+                    continue
+                entry = {
+                    **pick(raw, ("id", "display_name", "size", "updated_at")),
+                    "content_type": raw.get("content-type"),
+                    "folder": f"linked from {label}",
+                    "source": "linked",
+                }
+                entry["local_path"] = self.cached_file(
+                    course["id"], raw, old_files.get(file_id)
+                )
+                course["files"].append(entry)
+        course["files"] += [
+            f
+            for f in old.get("files", [])
+            if f.get("source") == "linked"
+            and f["id"] not in file_ids
+            and f.get("local_path")
+        ]
+        if refused:
+            course.setdefault("errors", {})["linked files"] = (
+                f"{refused} not accessible"
+            )
+
+    def ensure_text(self, entry: dict[str, Any]) -> None:
+        """Extract searchable text once per file version into text/<id>.json."""
+        if not extractable(entry):
+            return
+        target = self.config.data / "text" / f"{entry['id']}.json"
+        try:
+            existing = json.loads(target.read_text())
+        except (FileNotFoundError, ValueError):
+            existing = {}
+        if existing.get("updated_at") == entry.get("updated_at") and target.exists():
+            return
+        record: dict[str, Any] = {"updated_at": entry.get("updated_at")}
+        try:
+            record["pages"] = extract_text(
+                self.config.data / entry["local_path"],
+                entry["content_type"],
+                self.config.deps,
+            )
+        except Exception as error:  # noqa: BLE001 - a broken PDF must not stop the sync
+            # Recorded so an unreadable file is not retried every cycle.
+            record["error"] = f"{type(error).__name__}: {error}"[:300]
+        write_json(target, record)
+        self.extracted += 1
+
+    def cached_file(
+        self, course_id: int, raw: dict[str, Any], old: dict[str, Any] | None
+    ) -> str | None:
+        name = SAFE_NAME.sub("_", raw.get("display_name") or str(raw["id"]))[:120]
+        relative = f"files/{course_id}/{raw['id']}-{name}"
+        target = self.config.data / relative
+        size = int(raw.get("size") or 0)
+        fresh = (
+            old is not None
+            and old.get("local_path") == relative
+            and old.get("updated_at") == raw.get("updated_at")
+            and target.exists()
+        )
+        if fresh:
+            self.file_bytes += target.stat().st_size
+            return relative
+        url = raw.get("url")
+        if (
+            not url
+            or raw.get("locked_for_user")
+            or size > self.config.max_file_bytes
+            or self.file_bytes + size > self.config.files_budget
+        ):
+            return relative if target.exists() else None
+        try:
+            self.file_bytes += self.client.download(
+                url, target, self.config.max_file_bytes
+            )
+        except CanvasHTTPError as error:
+            print(f"Skipped file {raw['id']}: HTTP {error.status}", flush=True)
+            return relative if target.exists() else None
+        self.downloads += 1
+        return relative
+
+
+class State:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.values: dict[str, float] = {
+            "canvas_token_configured": 0,
+            "canvas_token_valid": 0,
+            "canvas_sync_last_attempt_timestamp_seconds": 0,
+            "canvas_sync_last_success_timestamp_seconds": 0,
+            "canvas_sync_last_duration_seconds": 0,
+            "canvas_cache_courses": 0,
+            "canvas_cache_file_bytes": 0,
+            "canvas_sync_requests": 0,
+        }
+        self.heartbeat = time.time()
+
+    def update(self, **values: float | None) -> None:
+        with self.lock:
+            for key, value in values.items():
+                name = f"canvas_{key}"
+                if value is None:
+                    self.values.pop(name, None)
+                else:
+                    self.values[name] = float(value)
+            self.heartbeat = time.time()
+
+    def render(self) -> str:
+        with self.lock:
+            lines = []
+            for name, value in sorted(self.values.items()):
+                lines += [f"# TYPE {name} gauge", f"{name} {value:.17g}"]
+            return "\n".join(lines) + "\n"
+
+
+def sync_once(config: Config, state: State, now: dt.datetime | None = None) -> bool:
+    """One cycle; returns True when a fresh snapshot was written."""
+    started = time.time()
+    token = read_token(config.credentials)
+    state.update(
+        token_configured=1 if token else 0,
+        token_expires_timestamp_seconds=read_expiry(config.credentials),
+        sync_last_attempt_timestamp_seconds=started,
+    )
+    status_path = config.data / "status.json"
+    status: dict[str, Any] = {"attempted_at": dt.datetime.now(dt.UTC).isoformat()}
+    try:
+        previous_status = json.loads(status_path.read_text())
+    except (FileNotFoundError, ValueError):
+        previous_status = {}
+    status["last_success_at"] = previous_status.get("last_success_at")
+    if not token:
+        status["state"] = "token missing"
+        state.update(token_valid=0)
+        write_json(status_path, status)
+        print("No Canvas token mounted; waiting for the Secret", flush=True)
+        return False
+    snapshot_path = config.data / "snapshot.json"
+    try:
+        previous = json.loads(snapshot_path.read_text())
+        if previous.get("schema") != SCHEMA:
+            previous = None
+    except (FileNotFoundError, ValueError):
+        previous = None
+    client = CanvasClient(config.base_url, token)
+    syncer = Syncer(client, config, now or dt.datetime.now(dt.UTC))
+    try:
+        snapshot = syncer.run(previous)
+    except CanvasAuthError:
+        status["state"] = "token rejected"
+        state.update(token_valid=0, sync_requests=client.requests)
+        write_json(status_path, status)
+        print("Canvas rejected the token; keeping the last snapshot", flush=True)
+        return False
+    except (CanvasHTTPError, OSError, ValueError) as error:
+        status["state"] = f"sync failed: {error}"
+        state.update(sync_requests=client.requests)
+        write_json(status_path, status)
+        print(f"Sync failed: {error}", flush=True)
+        return False
+    write_json(snapshot_path, snapshot)
+    try:
+        notified = canvas_notify.run(
+            config.data,
+            snapshot,
+            syncer.now,
+            config.ntfy_url,
+            config.ntfy_token,
+        )
+        if notified:
+            print(f"Sent {notified} notifications", flush=True)
+    except Exception:  # noqa: BLE001 - notifications must never fail a sync
+        traceback.print_exc()
+    try:
+        semantic_index.build(config.data, snapshot, config.model)
+    except Exception:  # noqa: BLE001 - search falls back to keywords
+        traceback.print_exc()
+    finished = time.time()
+    status.update(
+        state="ok",
+        last_success_at=snapshot["synced_at"],
+        courses=len(snapshot["courses"]),
+        downloads=syncer.downloads,
+    )
+    write_json(status_path, status)
+    state.update(
+        token_valid=1,
+        sync_last_success_timestamp_seconds=finished,
+        sync_last_duration_seconds=finished - started,
+        cache_courses=len(snapshot["courses"]),
+        cache_file_bytes=syncer.file_bytes,
+        sync_requests=client.requests,
+    )
+    print(
+        f"Synced {len(snapshot['courses'])} courses, {syncer.downloads} new files, "
+        f"{syncer.extracted} texts extracted, "
+        f"{client.requests} requests in {finished - started:.0f} s",
+        flush=True,
+    )
+    return True
+
+
+def serve_metrics(state: State, port: int, stale_after: float) -> None:
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/metrics":
+                body, code = state.render().encode(), 200
+            elif self.path == "/healthz":
+                alive = time.time() - state.heartbeat < stale_after
+                body, code = (b"ok\n", 200) if alive else (b"stalled\n", 503)
+            else:
+                body, code = b"not found\n", 404
+            self.send_response(code)
+            self.send_header("Content-Type", "text/plain; version=0.0.4")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+
+@contextlib.contextmanager
+def sync_lock(path: Path) -> Iterator[None]:
+    """One sync at a time: a manual `once` waits for the serve loop's cycle."""
+    with path.open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def main(argv: list[str]) -> int:
+    config = Config()
+    state = State()
+    command = argv[1] if len(argv) > 1 else "serve"
+    if command == "once":
+        with sync_lock(config.lock):
+            return 0 if sync_once(config, state) else 1
+    if command != "serve":
+        print(__doc__, file=sys.stderr)
+        return 2
+    serve_metrics(state, config.metrics_port, stale_after=3 * config.interval + 900)
+    while True:
+        try:
+            with sync_lock(config.lock):
+                sync_once(config, state)
+        except Exception:  # noqa: BLE001 - one bad cycle must not kill the loop
+            traceback.print_exc()
+        time.sleep(config.interval)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
