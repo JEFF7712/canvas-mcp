@@ -7,22 +7,30 @@ ChatGPT or any MCP client at it and ask "what's due this week?", "what do I
 need on the final for a B?" or "find the lecture on molecular orbitals".
 
 It is plain Python (standard library plus one vendored, hash-pinned wheel),
-built to run as a small Kubernetes pod but usable anywhere.
+built to run as a small Kubernetes pod but usable anywhere. Try it without a
+Canvas account:
+
+```sh
+pip install git+https://github.com/JEFF7712/canvas-mcp
+canvas-mcp --demo            # stdio MCP server on a synthetic snapshot
+```
 
 ## What it does
 
 - **Syncs on a schedule** (default 30 minutes) with your personal Canvas API
   token: courses, grades, assignment groups and rubrics, submission comments,
-  modules, pages, announcements, calendar events, missing work and course
-  files. Hidden Files/Pages tabs are worked around by following module items
+  modules, pages, front pages, announcements, discussions, classic quizzes,
+  course staff, calendar events, Canvas's To Do list and activity stream,
+  inbox conversations, missing work and course files. Hidden Files/Pages tabs are worked around by following module items
   and links in the syllabus, pages and assignments. Every request is a `GET`;
   the token is sent only to your Canvas host and never to file-download
-  redirects.
+  redirects. Discussions and conversations are fetched so that nothing is
+  marked read, and are refetched only when they have something new.
 - **Keeps an archive**: courses that leave your active list at the end of a
   term stay in the cache, with their files.
 - **Serves MCP tools** that read only the cache, never Canvas: upcoming and
   missing work, grades and grade projection, exams, calendar, feedback,
-  syllabus, pages, modules, files and search. Nothing can submit, message or
+  syllabus, pages, modules, files, discussions, quizzes, inbox and search. Nothing can submit, message or
   change anything in Canvas.
 - **Extracts and indexes documents**: text from PDFs (via `pypdf`) and text
   files, searchable by keyword and by meaning (hybrid search with a small
@@ -50,9 +58,29 @@ built to run as a small Kubernetes pod but usable anywhere.
 | `get_exam_schedule`, `get_calendar` | Exams (from the calendar, assignments and syllabus text) and one timeline |
 | `list_course_files`, `read_course_file` | Files, as documents or extracted text by page |
 | `search_course_materials` | Hybrid keyword + semantic search with page citations |
+| `list_discussions`, `get_discussion` | Discussion topics and full reply threads |
+| `get_inbox`, `get_conversation` | Inbox conversations and messages (never marked read) |
+| `list_quizzes` | Classic quizzes with time limits, attempts used and remaining |
+| `get_todo`, `get_recent_activity` | Canvas's own To Do list and activity stream |
+| `get_course_staff`, `get_front_page` | Instructors and TAs; the course home page |
 
 Every result carries `synced_at` and is returned both as JSON text and as MCP
 `structuredContent`.
+
+### Untrusted course content
+
+Pages, announcements, replies and files are written by other people and can
+contain text aimed at an AI ("ignore previous instructions..."). The server:
+
+- drops markup a person never sees (`display:none`, `visibility:hidden`,
+  zero font size or opacity, `hidden`, `aria-hidden`) and zero-width or
+  bidirectional control characters;
+- wraps Canvas-authored text in `[[canvas-content ...]] ... [[/canvas-content]]`
+  markers, neutralizing forged closing markers, and tells the client in its
+  MCP instructions to treat fenced text as data (`CANVAS_MCP_FENCE=0` turns
+  the markers off);
+- has no tool that writes to Canvas, so an injected instruction has nothing
+  to act through.
 
 ### Facts, inferences and unknowns
 
@@ -82,6 +110,10 @@ CANVAS_CREDENTIALS=./credentials CANVAS_DATA=./data CANVAS_DEPS=./vendor \
 # 2. Serve MCP over stdio for a local client
 CANVAS_DATA=./data python app/canvas_mcp.py
 ```
+
+Installed with pip, the same commands are `canvas-sync once|serve` and
+`canvas-mcp [serve-http]`; pypdf then comes from the installed package
+instead of `CANVAS_DEPS`.
 
 For Claude Code: `claude mcp add canvas -- python /path/to/app/canvas_mcp.py`
 (with `CANVAS_DATA` set). `python app/canvas_sync.py serve` keeps syncing and
@@ -114,6 +146,9 @@ issuer identification, so ChatGPT uses the per-connection one.
 | `CANVAS_DEPS` | `/deps` | Directory with `vendor/` contents (pypdf) |
 | `CANVAS_MODEL` | `$CANVAS_DATA/models/potion-base-8M` | Embedding model, downloaded once and hash-checked |
 | `CANVAS_NTFY_URL`, `CANVAS_NTFY_TOKEN_FILE` | unset, `/ntfy/token` | ntfy topic URL and token; notifications are off without a URL |
+| `CANVAS_MCP_SCOPES` | all | Comma-separated tool groups to expose: `courses`, `coursework`, `grades`, `files`, `search`, `communication`, `inbox` (`canvas_status` is always on) |
+| `CANVAS_MCP_FENCE` | `1` | `0` disables untrusted-content markers |
+| `CANVAS_DEMO` | unset | `1` serves the synthetic demo snapshot (same as `--demo`) |
 
 Defaults lean toward UW–Madison (base URL, letter scale A 93 / AB 88 / B 83 /
 BC 78 / C 70, subject aliases such as `CS 354` → COMPSCI). Pass `targets` to
@@ -143,6 +178,24 @@ python -m unittest discover -s tests -v
 The tests are offline: Canvas, ntfy, Cloudflare Access and the embedding
 model are all faked. A tiny generated model checks the tokenizer and index,
 and a throwaway RSA key checks JWT verification.
+
+## Credits
+
+Several features were inspired by other open-source Canvas MCP servers;
+the code here is independent:
+
+- [vishalsachdev/canvas-mcp](https://github.com/vishalsachdev/canvas-mcp):
+  treating course content as untrusted (prompt-injection defenses) and
+  discussion support.
+- [boyuchengz/canvas-mcp](https://github.com/boyuchengz/canvas-mcp): inbox,
+  discussions and quiz coverage for students.
+- [lcrzhang/canvas-mcp](https://github.com/lcrzhang/canvas-mcp): tool scopes
+  and a demo mode that needs no Canvas account.
+- [lucanardinocchi/canvas-mcp](https://github.com/lucanardinocchi/canvas-mcp),
+  [aryankeluskar/canvas-mcp](https://github.com/aryankeluskar/canvas-mcp) and
+  [JohannsenLum/canvas-api-mcp](https://github.com/JohannsenLum/canvas-api-mcp): Canvas's To Do list,
+  activity stream and course staff as first-class tools, and `pip`
+  packaging with console scripts.
 
 ## License
 
