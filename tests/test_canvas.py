@@ -1271,6 +1271,22 @@ class McpTests(unittest.TestCase):
         changes = self.call("get_recent_changes", days=7)
         self.assertFalse(changes.get("isError"))
 
+    def test_batch_reads_report_each_file(self) -> None:
+        result = self.call("read_course_files", files=[{"file_id": 1}, {"file_id": 99}])
+        summary = result["structuredContent"]["files"]
+        self.assertEqual(summary[0]["name"], "notes.txt")
+        self.assertIn("no cached file", summary[1]["error"])
+        self.assertIn("Carnot cycle", result["content"][2]["text"])
+        too_many = self.call("read_course_files", files=[{"file_id": 1}] * 11)
+        self.assertTrue(too_many["isError"])
+
+    def test_status_reports_capabilities_and_coverage(self) -> None:
+        status = json.loads(self.call("canvas_status")["content"][0]["text"])
+        self.assertEqual(status["server"]["version"], canvas_mcp.VERSION)
+        self.assertIn("read_course_files", status["server"]["tools"])
+        self.assertIn("available", status["server"]["pdf_page_images"])
+        self.assertEqual(status["courses"][0]["cached"], 2)
+
     def test_no_snapshot_points_at_status(self) -> None:
         (self.data / "snapshot.json").unlink()
         result = self.call("list_courses")
@@ -1338,13 +1354,16 @@ class PageImageTests(unittest.TestCase):
         )
 
     def call(self, **arguments: Any) -> dict[str, Any]:
+        return self.call_tool("read_course_file", **arguments)
+
+    def call_tool(self, name: str, **arguments: Any) -> dict[str, Any]:
         reply = canvas_mcp.handle(
             self.server,
             {
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "tools/call",
-                "params": {"name": "read_course_file", "arguments": arguments},
+                "params": {"name": name, "arguments": arguments},
             },
         )
         assert reply is not None
@@ -1391,6 +1410,17 @@ class PageImageTests(unittest.TestCase):
         self.assertEqual(header["truncated_after_page"], 2)
         self.assertEqual(len(header["pages"]), 2)
 
+    def test_a_batch_shares_one_image_budget(self) -> None:
+        result = self.call_tool(
+            "read_course_files",
+            files=[{"file_id": 3, "first_page": 2}, {"file_id": 3}],
+            max_images=3,
+        )
+        files = result["structuredContent"]["files"]
+        self.assertEqual(result["structuredContent"]["images_sent"], 3)
+        self.assertNotIn("truncated_after_page", files[0])
+        self.assertEqual(files[1]["truncated_after_page"], 2)
+
     def test_document_mode_and_image_files(self) -> None:
         document = self.call(file_id=3, mode="document")
         self.assertEqual(
@@ -1431,6 +1461,192 @@ class PageImageTests(unittest.TestCase):
         self.assertEqual(
             canvas_pdf.classify("∫ f dx = ∑ αᵢ ≤ ∞ " + TYPED, blank)[0], "both"
         )
+
+
+def study_course() -> dict[str, Any]:
+    names = [
+        ("Section 2 & 3 Lectures", "Lecture 10.pdf"),
+        ("Section 2 & 3 Lectures", "Lecture 2.pdf"),
+        ("Section 2 & 3 Lectures", "Lecture 14 (Midterm Topics).pdf"),
+        ("Midterm 2/Old Midterms", "Midterm 2 F25.pdf"),
+        ("Midterm 2/Old Midterms", "Midterm 2 F25 solutions.pdf"),
+        ("Midterm 1", "Midterm 1 Solution.pdf"),
+        ("Midterm 1/Old Midterms", "Midterm 1 Spring 2026.pdf"),
+        ("Midterm 1/Old Midterms", "Midterm 1 Solutions S26.pdf"),
+        ("Problem Sets", "CHEM562_F2026_PS01.pdf"),
+        ("Problem Set Key", "CHEM562_F2026_PS01_Key.pdf"),
+        ("Syllabus", "Syllabus.pdf"),
+        ("Uploaded Media", "image-1.png"),
+    ]
+    return {
+        **COURSE,
+        "files": [
+            {
+                "id": 700 + number,
+                "display_name": name,
+                "folder": f"course files/{folder}",
+                "content_type": "image/png"
+                if name.endswith(".png")
+                else "application/pdf",
+                "size": number,
+                "local_path": f"files/101/{700 + number}.pdf",
+            }
+            for number, (folder, name) in enumerate(names)
+        ],
+    }
+
+
+class ResourceTests(unittest.TestCase):
+    """Typed files, filtered search, course overview and batch reads."""
+
+    def test_file_types_from_real_names(self) -> None:
+        cases = {
+            ("Section 2 & 3 Lectures", "Lecture 34.pdf"): ["lecture"],
+            ("Section 2 & 3 Lectures", "Lecture 14 (Midterm Topics).pdf"): ["lecture"],
+            ("Midterm 2/Old Midterms", "Midterm 2 sol F25.pdf"): [
+                "exam",
+                "practice",
+                "solution",
+            ],
+            ("Midterm 1/Old Midterms", "22F_Midterm1_Sol.pdf"): [
+                "exam",
+                "practice",
+                "solution",
+            ],
+            ("Midterm 2", "Midterm_2_Solutions.pdf"): ["exam", "solution"],
+            ("Final Exam", "Final Exam F23.pdf"): ["exam", "practice"],
+            ("", "CHEM562_Practice_Exam_2_I_Key.pdf"): [
+                "exam",
+                "practice",
+                "solution",
+            ],
+            ("", "CHEM562_Exam_1_Key.pdf"): ["exam", "solution"],
+            ("Slides", "CHEM562_F2026_L16-L29_Completed.pdf"): ["lecture"],
+            ("Problem Set Key", "Chem562_F2026_PS06_Key.pdf"): [
+                "homework",
+                "solution",
+            ],
+            ("Homework Solutions", "HW 2 sol.pdf"): ["homework", "solution"],
+            ("Discussion Notes", "Discussion 12.pdf"): ["notes"],
+            ("Syllabus", "Syllabus.pdf"): ["syllabus"],
+            ("", "OutlineW14.pdf"): ["lecture"],
+            ("unfiled", "Biosemantics.pdf"): ["other"],
+        }
+        for (folder, name), expected in cases.items():
+            entry = {"display_name": name, "folder": f"course files/{folder}"}
+            self.assertEqual(canvas_data.file_types(entry), expected, name)
+        image = {"display_name": "L6 Correction.png", "content_type": "image/png"}
+        self.assertEqual(canvas_data.file_types(image), ["lecture", "image"])
+
+    def test_listing_filters_by_type(self) -> None:
+        course = study_course()
+        questions = canvas_data.course_files(
+            course, resource_types=["exam"], exclude_types=["solution"]
+        )
+        self.assertEqual(
+            [f["name"] for f in questions],
+            ["Midterm 2 F25.pdf", "Midterm 1 Spring 2026.pdf"],
+        )
+        with self.assertRaises(canvas_data.CanvasLookupError):
+            canvas_data.course_files(course, resource_types=["lectures"])
+
+    def test_search_leaves_out_solutions_on_request(self) -> None:
+        course = study_course()
+        text = {
+            703: ["Find the convolution of two exponentials."],
+            704: ["Convolution: f * g = integral of f(x) g(z - x) dx."],
+            700: ["Convolution of independent random variables."],
+        }
+        snapshot = {"courses": [course]}
+
+        def file_text(entry: dict[str, Any]) -> list[str] | None:
+            return text.get(entry["id"])
+
+        def search(**filters: Any) -> list[int]:
+            hits = canvas_data.search_materials(
+                snapshot,
+                "convolution",
+                "CHEM 343",
+                file_text=file_text,
+                mode="keyword",
+                **filters,
+            )
+            return [h["file_id"] for h in hits if h["kind"] == "file text"]
+
+        self.assertEqual(sorted(search()), [700, 703, 704])
+        self.assertEqual(
+            search(exclude_types=["solution"], resource_types=["exam"]), [703]
+        )
+        self.assertEqual(search(folder="lectures"), [700])
+        hits = canvas_data.search_materials(
+            snapshot, "convolution", "CHEM 343", file_text=file_text, mode="keyword"
+        )
+        solution = next(h for h in hits if h.get("file_id") == 704)
+        self.assertIn("solution", solution["types"])
+
+    def test_semantic_hits_are_filtered_too(self) -> None:
+        course = study_course()
+
+        def semantic(query: str, ids: set[int], limit: int) -> list[Any]:
+            self.assertEqual(limit, 400)
+            return [
+                (
+                    0.9,
+                    {
+                        "course_id": 101,
+                        "kind": "file text",
+                        "title": "key",
+                        "file_id": 704,
+                    },
+                ),
+                (
+                    0.8,
+                    {
+                        "course_id": 101,
+                        "kind": "file text",
+                        "title": "q",
+                        "file_id": 703,
+                    },
+                ),
+            ]
+
+        hits = canvas_data.search_materials(
+            {"courses": [course]},
+            "zzzz",
+            "CHEM 343",
+            semantic=semantic,
+            mode="semantic",
+            exclude_types=["solution"],
+        )
+        self.assertEqual([h["file_id"] for h in hits], [703])
+
+    def test_overview_orders_lectures_and_pairs_solutions(self) -> None:
+        course = study_course()
+        overview = canvas_data.course_overview(
+            {"courses": [course]}, course, NOW, lambda f: ["p"] * 3
+        )
+        self.assertEqual(
+            [lecture["name"] for lecture in overview["lectures"]],
+            ["Lecture 2.pdf", "Lecture 10.pdf", "Lecture 14 (Midterm Topics).pdf"],
+        )
+        exams = {e["title"]: e for e in overview["exams"]}
+        self.assertEqual(
+            [s["file_id"] for s in exams["midterm 2 f 25"]["solutions"]], [704]
+        )
+        self.assertEqual(
+            [p["file_id"] for p in exams["midterm 2 f 25"]["papers"]], [703]
+        )
+        self.assertTrue(exams["midterm 2 f 25"]["practice"])
+        self.assertNotIn("papers", exams["midterm 1"])
+        [homework] = overview["homework"]
+        self.assertEqual(homework["title"], "chem 562 f 2026 ps 1")
+        self.assertEqual(len(homework["papers"]), len(homework["solutions"]))
+        self.assertEqual(overview["syllabus"]["files"][0]["file_id"], 710)
+        self.assertEqual(overview["coverage"]["extracted_pages"], 36)
+        old = exams["midterm 1 s 26"]
+        self.assertEqual((len(old["papers"]), len(old["solutions"])), (1, 1))
+        # This term's midterm 1 key is not merged with the old paper.
+        self.assertFalse(exams["midterm 1"]["practice"])
 
 
 TERM = {"start_at": "2026-09-02T05:00:00Z", "end_at": "2026-12-23T05:00:00Z"}
@@ -2414,6 +2630,8 @@ class DemoTests(unittest.TestCase):
             "get_calendar": {"days": 14},
             "list_course_files": {"course": "DEMO 101"},
             "read_course_file": {"file_id": 502},
+            "read_course_files": {"files": [{"file_id": 502}]},
+            "get_course_overview": {"course": "DEMO 101"},
             "search_course_materials": {"query": "gear ratio"},
             "list_discussions": {"course": "DEMO 101"},
             "get_discussion": {"course": "DEMO 101", "topic": "HW4"},

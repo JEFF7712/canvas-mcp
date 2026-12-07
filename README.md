@@ -48,7 +48,7 @@ canvas-mcp --demo            # stdio MCP server on a synthetic snapshot
 
 | Tool | Purpose |
 | --- | --- |
-| `canvas_status` | Last sync time and whether the token still works |
+| `canvas_status` | Last sync time, token health, server version and capabilities (page rendering, semantic search), per-course cache and extraction coverage and sync errors |
 | `list_courses` | Credit courses and current scores |
 | `get_upcoming_assignments` | Work due in the next N days, with state, platform and completion |
 | `get_missing_assignments` | Work Canvas marks missing |
@@ -61,8 +61,9 @@ canvas-mcp --demo            # stdio MCP server on a synthetic snapshot
 | `get_assignment` | Instructions, rubric with your scores, feedback, submission status |
 | `get_feedback` | Recent instructor comments and rubric notes |
 | `get_exam_schedule`, `get_calendar` | Exams (from the calendar, assignments and syllabus text) and one timeline |
-| `list_course_files`, `read_course_file` | Files, as page text, rendered page images, or the document itself |
-| `search_course_materials` | Hybrid keyword + semantic search with page citations |
+| `get_course_overview` | One call to start studying: lectures in order, exams and homework paired with their solutions, syllabus, upcoming exams, coverage |
+| `list_course_files`, `read_course_file`, `read_course_files` | Files with inferred types, read as page text, rendered page images, or the document itself; several at once with a shared image budget |
+| `search_course_materials` | Hybrid keyword + semantic search with page citations, filterable by resource type and folder |
 | `list_discussions`, `get_discussion` | Discussion topics and full reply threads |
 | `get_inbox`, `get_conversation` | Inbox conversations and messages (never marked read) |
 | `list_quizzes` | Classic quizzes with time limits, attempts used and remaining |
@@ -86,6 +87,22 @@ contain text aimed at an AI ("ignore previous instructions..."). The server:
   the markers off);
 - has no tool that writes to Canvas, so an injected instruction has nothing
   to act through.
+
+### Finding files
+
+Each course file gets types from its name and folder: `lecture`, `exam`,
+`practice` (old or practice papers), `homework`, `solution`, `notes`,
+`syllabus`, `image`, `video` or `other`. A file can have several:
+`Midterm 2 F25 solutions.pdf` is exam, practice and solution. Search hits
+that are not files have their kind as type (`page`, `assignment`,
+`announcement`, `discussion`, `module item`).
+
+`search_course_materials` and `list_course_files` take `resource_types` and
+`exclude_types`, so `resource_types=["exam"], exclude_types=["solution"]`
+finds practice questions without spoiling them, and `folder` narrows to one
+folder. `get_course_overview` pairs each paper with its key by name
+(`PS01.pdf` with `PS01_Key.pdf`, `Midterm 1 Spring 2026.pdf` with
+`Midterm 1 Solutions S26.pdf`) and keeps old papers apart from this term's.
 
 ### Reading files
 
