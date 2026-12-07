@@ -141,7 +141,8 @@ or a hosted API), the sync worker transcribes them in a background thread:
 - Each transcription is cached under the page image's SHA-256, the model and
   the prompt version, so unchanged pages, and the same page inside a combined
   deck, are never sent twice. A page the endpoint refuses is skipped, not
-  retried every round.
+  retried every round. A transcription that ends in a run of identical lines is cut there,
+  or counted as a failed page when nothing useful came before it.
 - Transcriptions live apart from extracted text (`vision/files/<id>.json`).
   Search returns them as hits of kind `transcription`; `read_course_file`
   shows them beside the page image, and with `mode=text` beside the
@@ -223,6 +224,7 @@ issuer identification, so ChatGPT uses the per-connection one.
 | `CANVAS_VISION_TOKEN_FILE` | unset | File holding a bearer token for a hosted endpoint |
 | `CANVAS_VISION_DPI`, `CANVAS_VISION_MAX_SIDE` | `150`, `1280` | Page rendering for the model |
 | `CANVAS_VISION_TIMEOUT`, `CANVAS_VISION_IDLE` | `600`, `600` | Seconds per page request; seconds between rounds |
+| `CANVAS_VISION_REPEAT_PENALTY` | `1.1` | llama.cpp repeat penalty (last 256 tokens), which stops whole-line loops on handwritten pages; empty omits it for APIs that reject it |
 | `CANVAS_VISION_HOURS` | unset (any time) | Local hours when transcription may run, e.g. `1-8`; a shared GPU stays free the rest of the day. `canvas-sync transcribe N` ignores it |
 | `CANVAS_DEMO` | unset | `1` serves the synthetic demo snapshot (same as `--demo`) |
 

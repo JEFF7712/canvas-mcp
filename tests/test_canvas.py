@@ -1492,6 +1492,20 @@ class PageImageTests(unittest.TestCase):
         self.assertEqual(again.run_once(), 2)
         self.assertEqual(len(more), 1)
 
+    def test_runaway_line_loops_are_cut(self) -> None:
+        looped = (
+            "# Tail bounds\nMarkov: P(X >= a) <= EX / a for nonnegative X\n"
+            "Chebyshev: P(|X - mu| > a) <= Var X / a^2\n" + "\\text{ } \\\\\n" * 40
+        )
+        cut = canvas_vision.cut_loops(looped)
+        self.assertNotIn("\\text{ }", cut)
+        self.assertTrue(cut.endswith("[truncated: the model repeated a line]"))
+        # A loop with nothing useful before it is a failed page, not a transcript.
+        with self.assertRaises(canvas_vision.RepeatedOutput):
+            canvas_vision.cut_loops("$$\n" + "&\\text{ } \\\\\n" * 40)
+        table = "| a |\n" + "\n".join(f"| {n} |" for n in range(30))
+        self.assertEqual(canvas_vision.cut_loops(table), table)
+
     def test_vision_hours_window(self) -> None:
         night = canvas_vision.Settings("http://v/v1", "m", hours=(22, 6))
         self.assertEqual(
