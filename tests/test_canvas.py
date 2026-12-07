@@ -751,7 +751,7 @@ class DataTests(unittest.TestCase):
     }
 
     def test_weighted_projection(self) -> None:
-        result = canvas_data.project_grade(COURSE)
+        result = canvas_data.project_grade(COURSE, now=NOW)
         # Homework 9/10 at 40%, exams 80/100 at 60% -> 84.
         self.assertEqual(result["current_percent"], 84.0)
         # Zero on the rest: 0.4*9/20 + 0.6*80/200 = 42; perfect: 0.4*19/20 + 0.6*180/200 = 92.
@@ -763,7 +763,7 @@ class DataTests(unittest.TestCase):
 
     def test_unweighted_projection_and_secured_targets(self) -> None:
         course = {**COURSE, "apply_group_weights": False}
-        result = canvas_data.project_grade(course, {"pass": 40.0})
+        result = canvas_data.project_grade(course, {"pass": 40.0}, now=NOW)
         self.assertAlmostEqual(result["current_percent"], 80.91, places=2)
         self.assertEqual(
             result["needed_average_on_remaining_percent"]["pass"], "secured"
