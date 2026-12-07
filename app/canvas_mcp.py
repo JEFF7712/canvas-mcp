@@ -887,7 +887,7 @@ class Server:
                             )
                         else:
                             sent, reason = mode, "requested"
-                        png = b""
+                        png, width, height = b"", 0, 0
                         if sent != "text":
                             if images == MAX_PAGE_IMAGES:
                                 info["truncated_after_page"] = number - 1
