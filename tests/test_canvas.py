@@ -1492,6 +1492,15 @@ class PageImageTests(unittest.TestCase):
         self.assertEqual(again.run_once(), 2)
         self.assertEqual(len(more), 1)
 
+    def test_vision_hours_window(self) -> None:
+        night = canvas_vision.Settings("http://v/v1", "m", hours=(22, 6))
+        self.assertEqual(
+            [h for h in range(24) if night.open_now(h)], [0, 1, 2, 3, 4, 5, 22, 23]
+        )
+        day = canvas_vision.Settings("http://v/v1", "m", hours=(1, 8))
+        self.assertEqual([h for h in range(24) if day.open_now(h)], list(range(1, 8)))
+        self.assertTrue(canvas_vision.Settings("http://v/v1", "m").open_now(13))
+
     def test_a_busy_endpoint_is_retried_not_marked_failed(self) -> None:
         transcriber, _ = self.transcriber([503])
         with self.assertRaises(urllib.error.HTTPError):

@@ -223,6 +223,7 @@ issuer identification, so ChatGPT uses the per-connection one.
 | `CANVAS_VISION_TOKEN_FILE` | unset | File holding a bearer token for a hosted endpoint |
 | `CANVAS_VISION_DPI`, `CANVAS_VISION_MAX_SIDE` | `150`, `1280` | Page rendering for the model |
 | `CANVAS_VISION_TIMEOUT`, `CANVAS_VISION_IDLE` | `600`, `600` | Seconds per page request; seconds between rounds |
+| `CANVAS_VISION_HOURS` | unset (any time) | Local hours when transcription may run, e.g. `1-8`; a shared GPU stays free the rest of the day. `canvas-sync transcribe N` ignores it |
 | `CANVAS_DEMO` | unset | `1` serves the synthetic demo snapshot (same as `--demo`) |
 
 Defaults lean toward UW–Madison (base URL, letter scale A 93 / AB 88 / B 83 /
