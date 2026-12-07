@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "canvas-mcp"
-version = "0.2.0"
+version = "0.3.0"
 description = "Read-only Canvas LMS cache and MCP server for AI assistants"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.12"
 # The container uses the hash-pinned wheel in vendor/ instead (CANVAS_DEPS).
-dependencies = ["pypdf==7.1.0"]
+dependencies = ["pypdf==7.1.0", "pypdfium2==5.15.2"]
 
 [project.scripts]
 canvas-mcp = "canvas_mcp:cli"
@@ -25,6 +25,7 @@ py-modules = [
     "canvas_demo",
     "canvas_mcp",
     "canvas_notify",
+    "canvas_pdf",
     "canvas_semantic",
     "canvas_sync",
 ]

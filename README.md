@@ -6,7 +6,7 @@ courses, served to AI assistants over the
 ChatGPT or any MCP client at it and ask "what's due this week?", "what do I
 need on the final for a B?" or "find the lecture on molecular orbitals".
 
-It is plain Python (standard library plus one vendored, hash-pinned wheel),
+It is plain Python (standard library plus two hash-pinned wheels),
 built to run as a small Kubernetes pod but usable anywhere. Try it without a
 Canvas account:
 
@@ -35,6 +35,11 @@ canvas-mcp --demo            # stdio MCP server on a synthetic snapshot
 - **Extracts and indexes documents**: text from PDFs (via `pypdf`) and text
   files, searchable by keyword and by meaning (hybrid search with a small
   static embedding model, no GPU or model server).
+- **Renders pages a model has to see**: handwritten notes, scans, diagrams
+  and equations lose their meaning in extracted text (a tablet export of a
+  probability lecture came back as `Lacture 34 ... σa CLT`). `read_course_file`
+  judges each PDF page and returns MCP image content (a PNG rendered with
+  PDFium) for those pages, and plain text for typed ones.
 - **Optionally notifies** through [ntfy](https://ntfy.sh), only about what
   Canvas does not tell you itself: a morning digest of work due in 48 hours,
   newly missing work, letter-grade cutoff crossings and exam reminders.
@@ -56,7 +61,7 @@ canvas-mcp --demo            # stdio MCP server on a synthetic snapshot
 | `get_assignment` | Instructions, rubric with your scores, feedback, submission status |
 | `get_feedback` | Recent instructor comments and rubric notes |
 | `get_exam_schedule`, `get_calendar` | Exams (from the calendar, assignments and syllabus text) and one timeline |
-| `list_course_files`, `read_course_file` | Files, as documents or extracted text by page |
+| `list_course_files`, `read_course_file` | Files, as page text, rendered page images, or the document itself |
 | `search_course_materials` | Hybrid keyword + semantic search with page citations |
 | `list_discussions`, `get_discussion` | Discussion topics and full reply threads |
 | `get_inbox`, `get_conversation` | Inbox conversations and messages (never marked read) |
@@ -81,6 +86,24 @@ contain text aimed at an AI ("ignore previous instructions..."). The server:
   the markers off);
 - has no tool that writes to Canvas, so an injected instruction has nothing
   to act through.
+
+### Reading files
+
+`read_course_file(file_id, mode, first_page, last_page, dpi)`:
+
+| `mode` | PDFs | Other files |
+| --- | --- | --- |
+| `auto` (default) | Per page: text for typed pages; a page image for handwriting, scans and diagrams with little text; both for drawings beside text and equation-heavy pages | Images as image content, text files as text, anything else as the document |
+| `text` (or `as_text`) | Extracted text only | Extracted text |
+| `image` | Every page as an image | Image files only |
+| `both` | Text and image for every page | Image files only |
+| `document` | The whole PDF (up to 10 MiB) as an embedded resource | The file itself |
+
+Each page in the result says what was `sent` and why. A call returns at most
+8 page images or 8 MiB of PNG (`dpi` 72-300, default 150, longest side capped
+at 2000 px); `truncated_after_page` says where to continue. Whether a remote
+client shows the images to its model depends on the client's support for MCP
+image content.
 
 ### Facts, inferences and unknowns
 
@@ -108,12 +131,12 @@ CANVAS_CREDENTIALS=./credentials CANVAS_DATA=./data CANVAS_DEPS=./vendor \
   python app/canvas_sync.py once
 
 # 2. Serve MCP over stdio for a local client
-CANVAS_DATA=./data python app/canvas_mcp.py
+CANVAS_DATA=./data CANVAS_DEPS=./vendor python app/canvas_mcp.py
 ```
 
 Installed with pip, the same commands are `canvas-sync once|serve` and
-`canvas-mcp [serve-http]`; pypdf then comes from the installed package
-instead of `CANVAS_DEPS`.
+`canvas-mcp [serve-http]`; pypdf and pypdfium2 then come from the installed
+packages instead of `CANVAS_DEPS`.
 
 For Claude Code: `claude mcp add canvas -- python /path/to/app/canvas_mcp.py`
 (with `CANVAS_DATA` set). `python app/canvas_sync.py serve` keeps syncing and
@@ -143,7 +166,7 @@ issuer identification, so ChatGPT uses the per-connection one.
 | `CANVAS_DATA` | `/data` | Cache directory |
 | `CANVAS_SYNC_INTERVAL` | `1800` | Seconds between syncs |
 | `CANVAS_MAX_FILE_MB`, `CANVAS_FILES_BUDGET_GB` | `50`, `8` | Download limits |
-| `CANVAS_DEPS` | `/deps` | Directory with `vendor/` contents (pypdf) |
+| `CANVAS_DEPS` | `/deps` | Directory with `vendor/` contents (pypdf, pypdfium2); both the sync worker and the MCP server read it |
 | `CANVAS_MODEL` | `$CANVAS_DATA/models/potion-base-8M` | Embedding model, downloaded once and hash-checked |
 | `CANVAS_NTFY_URL`, `CANVAS_NTFY_TOKEN_FILE` | unset, `/ntfy/token` | ntfy topic URL and token; notifications are off without a URL |
 | `CANVAS_MCP_SCOPES` | all | Comma-separated tool groups to expose: `courses`, `coursework`, `grades`, `files`, `search`, `communication`, `inbox` (`canvas_status` is always on) |
@@ -160,9 +183,16 @@ file is re-read every cycle, so rotating it needs no restart.
 
 ## Supply chain
 
-- Runtime dependencies are the Python standard library plus
-  `vendor/pypdf-7.1.0-py3-none-any.whl`. Its SHA-256 is pinned in
-  `vendor/manifest.json` and checked before import.
+- Runtime dependencies are the Python standard library plus two wheels
+  pinned by SHA-256 in `vendor/manifest.json`:
+  - `pypdf` (pure Python, text extraction) is vendored in `vendor/` and
+    checked before import.
+  - `pypdfium2` (BSD-3-Clause/Apache-2.0, bundles Google's PDFium for page
+    rendering) is too large to vendor. The sync worker downloads the x86_64
+    manylinux wheel from PyPI once, refuses any other digest and unpacks it
+    into `$CANVAS_DATA/deps/`, where the MCP server loads it. Elsewhere the
+    installed package is used; without one, `mode=auto` falls back to
+    extracted text and says so. PyMuPDF was not used because it is AGPL.
 - The embedding model ([`minishlab/potion-base-8M`](https://huggingface.co/minishlab/potion-base-8M),
   MIT) is fetched from a fixed revision and refused if either file's SHA-256
   differs (`FILES` in `app/canvas_semantic.py`). No neural network runs at
