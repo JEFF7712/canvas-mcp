@@ -859,6 +859,7 @@ class Server:
                 "updated_at": page.get("updated_at"),
                 "text": data.html_to_text(page.get("body")),
                 "links": data.html_links(page.get("body")),
+                "images": data.html_images(page.get("body"), found),
                 "url": data.page_url(snapshot, found, page.get("url", "")),
             }
         elif name == "get_syllabus":

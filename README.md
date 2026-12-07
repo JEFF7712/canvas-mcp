@@ -105,6 +105,12 @@ folder. `get_course_overview` pairs each paper with its key by name
 (`PS01.pdf` with `PS01_Key.pdf`, `Midterm 1 Spring 2026.pdf` with
 `Midterm 1 Solutions S26.pdf`) and keeps old papers apart from this term's.
 
+Images embedded in pages, assignments, announcements, discussions and the
+syllabus are listed under `images` with their `file_id` (Canvas caches
+them like any linked file), and leave an `[image: alt; file_id N]` marker
+where they sit in the text, so `read_course_files` can fetch them as image
+content. Equation-editor images become their LaTeX, `\( ... \)`, inline.
+
 ### Reading files
 
 `read_course_file(file_id, mode, first_page, last_page, dpi)`:

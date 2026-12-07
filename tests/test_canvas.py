@@ -831,6 +831,35 @@ class DataTests(unittest.TestCase):
             "Grading\n\n- Homework 40%",
         )
 
+    def test_embedded_images_and_equations(self) -> None:
+        markup = (
+            '<p>Evaluate <img class="equation_image" alt="LaTeX: \\int_0^1 x\\,dx" '
+            'src="/equation_images/1"> using <img src="/courses/101/files/77/preview" '
+            'alt="Benzene"> and <img src="https://cdn.example.edu/a.png">'
+            '<span style="display:none"><img src="/courses/101/files/99/preview">'
+            '</span><img src="data:image/png;base64,AA"></p>'
+        )
+        self.assertEqual(
+            canvas_data.html_to_text(markup),
+            "Evaluate \\(\\int_0^1 x\\,dx\\) using [image: Benzene; file_id 77] "
+            "and [image; https://cdn.example.edu/a.png]",
+        )
+        course = {
+            "files": [{"id": 77, "display_name": "benzene.png", "local_path": "x"}]
+        }
+        self.assertEqual(
+            canvas_data.html_images(markup, course),
+            [
+                {
+                    "alt": "Benzene",
+                    "file_id": 77,
+                    "name": "benzene.png",
+                    "cached": True,
+                },
+                {"alt": None, "url": "https://cdn.example.edu/a.png"},
+            ],
+        )
+
     def test_links_survive_text_extraction(self) -> None:
         markup = '<p>See <a href="/courses/1/files/55/download">the syllabus</a>.</p>'
         self.assertEqual(

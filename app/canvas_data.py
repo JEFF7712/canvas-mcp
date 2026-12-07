@@ -110,6 +110,7 @@ class _Text(HTMLParser):
         self.parts: list[str] = []
         self.skip = 0
         self.links: list[dict[str, Any]] = []
+        self.images: list[dict[str, Any]] = []
         self.href: str | None = None
         self.anchor: list[str] = []
         # Open elements and whether each hides its content.
@@ -132,6 +133,31 @@ class _Text(HTMLParser):
             href = dict(attrs).get("href")
             self.href = clean_url(href) if href else None
             self.anchor = []
+        if tag == "img" and not self.concealed:
+            self.image(dict(attrs))
+
+    def image(self, attrs: dict[str, str | None]) -> None:
+        """Equation-editor images become their LaTeX; other images leave a
+        marker in the text and are listed, with a file_id when Canvas hosts them."""
+        latex = attrs.get("data-equation-content")
+        if latex is None and "equation_image" in (attrs.get("class") or ""):
+            latex = (attrs.get("alt") or "").removeprefix("LaTeX: ")
+        if latex:
+            self.parts.append(f" \\({latex}\\) ")
+            return
+        src = attrs.get("src") or ""
+        alt = (attrs.get("alt") or "").strip()
+        match = FILE_LINK.search(src)
+        entry: dict[str, Any] = {"alt": alt or None}
+        if match:
+            entry["file_id"] = int(match.group(1))
+        elif src.startswith(("http://", "https://")):
+            entry["url"] = clean_url(src)
+        else:
+            return  # data: URIs and other inline images carry nothing to fetch
+        self.images.append(entry)
+        where = f"file_id {entry['file_id']}" if match else entry["url"]
+        self.parts.append(f" [image{': ' + alt if alt else ''}; {where}] ")
 
     def handle_endtag(self, tag: str) -> None:
         # Pop to the matching element; tolerates unclosed children.
@@ -181,6 +207,21 @@ def html_to_text(markup: str | None) -> str:
 def html_links(markup: str | None) -> list[dict[str, Any]]:
     """Links in HTML; file_id is set for links to Canvas files."""
     return _parse(markup).links
+
+
+def html_images(
+    markup: str | None, course: dict[str, Any] | None = None
+) -> list[dict[str, Any]]:
+    """Images in HTML. With the course, Canvas-hosted ones carry their file
+    name and whether the cache holds them for read_course_file."""
+    files = {f["id"]: f for f in (course or {}).get("files", [])}
+    images = _parse(markup).images
+    for image in images:
+        entry = files.get(image.get("file_id"))
+        if entry is not None:
+            image["name"] = entry.get("display_name")
+            image["cached"] = bool(entry.get("local_path"))
+    return images
 
 
 def linked_file_ids(markup: str | None) -> list[int]:
@@ -531,6 +572,7 @@ def assignment_detail(
         "allowed_attempts": assignment.get("allowed_attempts"),
         "instructions": html_to_text(assignment.get("description")),
         "links": html_links(assignment.get("description")),
+        "images": html_images(assignment.get("description"), course),
         "rubric": rubric,
         "submission": {
             "submitted_in_canvas": _submitted(submission),
@@ -1473,6 +1515,7 @@ def recent_announcements(
                     "posted_at": item.get("posted_at"),
                     "author": item.get("author"),
                     "text": html_to_text(item.get("message")),
+                    "images": html_images(item.get("message"), c),
                     "url": item.get("html_url"),
                 }
             )
@@ -1828,6 +1871,7 @@ def syllabus_detail(snapshot: dict[str, Any], course: dict[str, Any]) -> dict[st
         "course": course.get("course_code"),
         "text": html_to_text(course.get("syllabus_html")),
         "links": links,
+        "images": html_images(course.get("syllabus_html"), course),
         "syllabus_files": named,
         "hint": "Read a linked or named syllabus file with read_course_file(file_id).",
     }
@@ -2242,6 +2286,7 @@ def discussion_detail(course: dict[str, Any], topic: str | int) -> dict[str, Any
         "author": found.get("author"),
         "posted_at": found.get("posted_at"),
         "text": html_to_text(found.get("message")),
+        "images": html_images(found.get("message"), course),
         "replies": [
             {
                 "id": e.get("id"),
@@ -2249,6 +2294,7 @@ def discussion_detail(course: dict[str, Any], topic: str | int) -> dict[str, Any
                 "author": e.get("author"),
                 "created_at": e.get("created_at"),
                 "text": html_to_text(e.get("message")),
+                "images": html_images(e.get("message"), course),
             }
             for e in found.get("entries", [])
         ],
@@ -2399,5 +2445,6 @@ def front_page(snapshot: dict[str, Any], course: dict[str, Any]) -> dict[str, An
         "updated_at": page.get("updated_at"),
         "text": html_to_text(page.get("body")),
         "links": html_links(page.get("body")),
+        "images": html_images(page.get("body"), course),
         "url": page_url(snapshot, course, page["url"]) if page.get("url") else None,
     }
