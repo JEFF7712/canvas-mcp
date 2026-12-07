@@ -1534,6 +1534,7 @@ FILE_TYPES = (
     "homework",
     "solution",
     "notes",
+    "reference",
     "syllabus",
     "image",
     "video",
@@ -1549,6 +1550,13 @@ _TOPIC_LABELS = (
     ),
     ("exam", re.compile(r"\b(?:exams?|midterms?|finals?|quiz(?:zes)?|tests?)\b")),
     ("notes", re.compile(r"\b(?:notes|handouts?|discussions?)\b")),
+    (
+        "reference",
+        re.compile(
+            r"\b(?:distributions|integrals|constants|(?:formula|equation|cheat|"
+            r"reference|crib|data) sheets?|tables? of \w+|cover sheet)\b"
+        ),
+    ),
     ("syllabus", re.compile(r"\bsyllabus\b")),
 )
 _SOLUTION = re.compile(r"\b(?:sol|sols|solns?|solutions?|keys?|answers?)\b")
@@ -1560,7 +1568,8 @@ _PRACTICE = re.compile(
 
 
 def _words(text: str) -> str:
-    """Lowercase words with letters and digits split: "22F_Midterm1" -> "22 f midterm 1"."""
+    """Lowercase words, split at digits and camel case: "22F_Midterm1" -> "22 f midterm 1"."""
+    text = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", text)  # "ReferenceSheet"
     text = re.sub(r"\.(?:pdf|docx?|pptx?|txt|html?)$", "", text.lower())
     text = re.sub(r"(?<=[a-z])(?=\d)|(?<=\d)(?=[a-z])", " ", text)
     return " ".join(re.findall(r"[a-z]+|\d+", text))
@@ -1572,8 +1581,9 @@ def file_types(entry: dict[str, Any]) -> list[str]:
     labels = {label for label, pattern in _TOPIC_LABELS if pattern.search(name)}
     if not labels:
         labels = {label for label, pattern in _TOPIC_LABELS if pattern.search(folder)}
-    if "lecture" in labels:
-        labels.discard("exam")  # "Lecture 14 (Midterm Topics)"
+    if labels & {"lecture", "reference"}:
+        # "Lecture 14 (Midterm Topics)", "Midterm 1 formula sheet"
+        labels.discard("exam")
     if _SOLUTION.search(name) or _SOLUTION.search(folder):
         labels.add("solution")
     if labels & {"exam", "homework"} and (
@@ -1681,7 +1691,8 @@ def course_overview(
             seen[key].setdefault("copies", []).append(f["id"])
         else:
             seen[key] = {"entry": f, "types": file_types(f)}
-    lectures, notes, syllabus, other, media = [], [], [], 0, 0
+    lectures, notes, syllabus, reference = [], [], [], []
+    other = media = 0
     papers: dict[str, dict[str, dict[str, Any]]] = {"exam": {}, "homework": {}}
     cached = extracted = pages = 0
     for item in seen.values():
@@ -1713,6 +1724,8 @@ def course_overview(
             lectures.append({**brief, "folder": f.get("folder")})
         elif "syllabus" in types:
             syllabus.append(brief)
+        elif "reference" in types:
+            reference.append({**brief, "folder": f.get("folder")})
         elif "notes" in types:
             notes.append({**brief, "folder": f.get("folder")})
         else:
@@ -1731,6 +1744,7 @@ def course_overview(
         "exams": _paired(papers["exam"]),
         "homework": _paired(papers["homework"]),
         "notes": notes,
+        "reference": reference,
         "media_files": media,
         "other_files": other,
         "coverage": {

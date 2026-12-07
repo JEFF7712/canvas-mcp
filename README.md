@@ -92,6 +92,7 @@ contain text aimed at an AI ("ignore previous instructions..."). The server:
 
 Each course file gets types from its name and folder: `lecture`, `exam`,
 `practice` (old or practice papers), `homework`, `solution`, `notes`,
+`reference` (formula sheets, distribution tables),
 `syllabus`, `image`, `video` or `other`. A file can have several:
 `Midterm 2 F25 solutions.pdf` is exam, practice and solution. Search hits
 that are not files have their kind as type (`page`, `assignment`,

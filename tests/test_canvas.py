@@ -1531,6 +1531,11 @@ class ResourceTests(unittest.TestCase):
             ("Syllabus", "Syllabus.pdf"): ["syllabus"],
             ("", "OutlineW14.pdf"): ["lecture"],
             ("unfiled", "Biosemantics.pdf"): ["other"],
+            # The name wins over the folder: a reference sheet in an exam folder.
+            ("Midterm 1", "Named distributions.pdf"): ["reference"],
+            ("", "Integrals.pdf"): ["reference"],
+            ("Exam 2", "Midterm 2 Formula Sheet.pdf"): ["reference"],
+            ("", "E2_Cover&ReferenceSheet.pdf"): ["reference"],
         }
         for (folder, name), expected in cases.items():
             entry = {"display_name": name, "folder": f"course files/{folder}"}
