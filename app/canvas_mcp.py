@@ -31,7 +31,7 @@ import canvas_pdf
 import canvas_semantic as semantic
 from canvas_access import AccessDenied, AccessVerifier
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 MAX_BLOB_BYTES = 10 * 2**20
 MAX_TEXT_CHARS = 200_000
@@ -887,7 +887,7 @@ class Server:
                             )
                         else:
                             sent, reason = mode, "requested"
-                        png = b""
+                        png, width, height = b"", 0, 0
                         if sent != "text":
                             if images == MAX_PAGE_IMAGES:
                                 info["truncated_after_page"] = number - 1
