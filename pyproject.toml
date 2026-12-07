@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "canvas-mcp"
-version = "0.5.0"
+version = "0.5.1"
 description = "Read-only Canvas LMS cache and MCP server for AI assistants"
 readme = "README.md"
 license = "MIT"
