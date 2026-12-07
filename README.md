@@ -144,8 +144,11 @@ or a hosted API), the sync worker transcribes them in a background thread:
   retried every round.
 - Transcriptions live apart from extracted text (`vision/files/<id>.json`).
   Search returns them as hits of kind `transcription`; `read_course_file`
-  shows them beside the page image, marked as machine-made. The image stays
+  shows them beside the page image, and with `mode=text` beside the
+  extracted text, always marked as machine-made. The image stays
   authoritative.
+- One page per request, one request at a time. A busy or loading endpoint
+  (HTTP 429, 502, 503, 504) ends the round and the next one retries.
 - Without a URL nothing changes: syncing never depends on a model.
   `canvas-sync transcribe [N]` runs one bounded pass, e.g. to try a model.
 
@@ -216,7 +219,7 @@ issuer identification, so ChatGPT uses the per-connection one.
 | `CANVAS_MCP_SCOPES` | all | Comma-separated tool groups to expose: `courses`, `coursework`, `grades`, `files`, `search`, `communication`, `inbox` (`canvas_status` is always on) |
 | `CANVAS_MCP_FENCE` | `1` | `0` disables untrusted-content markers |
 | `CANVAS_VISION_URL` | unset | OpenAI-compatible base URL (e.g. `http://vision:8080/v1`); vision transcription is off without it |
-| `CANVAS_VISION_MODEL` | `qwen3-vl-4b-instruct` | Model name sent to the endpoint, and part of the cache key |
+| `CANVAS_VISION_MODEL` | `qwen3-vl-4b` | Model name sent to the endpoint, and part of the cache key |
 | `CANVAS_VISION_TOKEN_FILE` | unset | File holding a bearer token for a hosted endpoint |
 | `CANVAS_VISION_DPI`, `CANVAS_VISION_MAX_SIDE` | `150`, `1280` | Page rendering for the model |
 | `CANVAS_VISION_TIMEOUT`, `CANVAS_VISION_IDLE` | `600`, `600` | Seconds per page request; seconds between rounds |

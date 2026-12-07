@@ -40,6 +40,8 @@ PROMPT = (
     "[figure: ...]. End with one line, 'Topics: ', naming the concepts on the page."
 )
 Opener = Callable[..., Any]
+# A shared gateway answers these while it loads a model or is busy.
+BUSY = {429, 502, 503, 504}
 
 
 def _write_json(path: Path, value: Any) -> None:
@@ -77,7 +79,7 @@ class Settings:
         token = Path(token_file).read_text().strip() if token_file else None
         return cls(
             url,
-            os.environ.get("CANVAS_VISION_MODEL", "qwen3-vl-4b-instruct"),
+            os.environ.get("CANVAS_VISION_MODEL", "qwen3-vl-4b"),
             token,
             int(os.environ.get("CANVAS_VISION_DPI", "150")),
             int(os.environ.get("CANVAS_VISION_MAX_SIDE", "1280")),
@@ -239,8 +241,10 @@ class Transcriber:
                         record["pages"][str(number)] = self.page(entry, number, pdfium)
                         done += 1
                     except urllib.error.HTTPError as error:
-                        # The endpoint answered but refused this page (too large,
-                        # bad output): skip it until the model or prompt changes.
+                        if error.code in BUSY:
+                            raise  # loading or overloaded: the next round retries
+                        # The endpoint refused this page (too large, bad output):
+                        # skip it until the model or prompt changes.
                         failed[str(number)] = f"HTTP {error.code}"
                     _write_json(path, record)
         return done
@@ -257,6 +261,11 @@ class Transcriber:
                         f"Transcribed {done} pages in {time.time() - started:.0f} s",
                         flush=True,
                     )
+            except urllib.error.HTTPError as error:
+                print(
+                    f"Vision endpoint busy (HTTP {error.code}); retrying later",
+                    flush=True,
+                )
             except Exception:  # noqa: BLE001 - transcription must never stop syncing
                 traceback.print_exc()
             stop.wait(self.settings.idle)

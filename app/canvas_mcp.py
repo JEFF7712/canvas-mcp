@@ -1045,13 +1045,22 @@ class Server:
             )
         total = len(pages)
         first, last = _page_range(first_page, last_page, total, entry)
+        transcript = self.transcripts(entry) or {"pages": {}}
         returned, chunks, size = [], [], 0
         for number in range(first, last + 1):
             chunk = f"--- page {number} ---\n{pages[number - 1]}"
+            record: dict[str, Any] = {"page_number": number, "text": pages[number - 1]}
+            machine = transcript["pages"].get(number)
+            if machine:
+                # Handwritten and scanned pages read as text through the model.
+                chunk += (
+                    f"\n[{data.TRANSCRIPT_NOTE} ({transcript['model']})]\n{machine}"
+                )
+                record.update(transcription=machine, transcribed_by=transcript["model"])
             if size + len(chunk) > MAX_TEXT_CHARS:
                 info["truncated_after_page"] = number - 1
                 break
-            returned.append({"page_number": number, "text": pages[number - 1]})
+            returned.append(record)
             chunks.append(chunk)
             size += len(chunk)
         info["total_pages"] = total

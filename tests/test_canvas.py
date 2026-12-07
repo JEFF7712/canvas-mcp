@@ -1492,6 +1492,15 @@ class PageImageTests(unittest.TestCase):
         self.assertEqual(again.run_once(), 2)
         self.assertEqual(len(more), 1)
 
+    def test_a_busy_endpoint_is_retried_not_marked_failed(self) -> None:
+        transcriber, _ = self.transcriber([503])
+        with self.assertRaises(urllib.error.HTTPError):
+            transcriber.run_once()
+        record = json.loads((self.data / "vision/files/3.json").read_text())
+        self.assertEqual((record["pages"], record.get("failed", {})), ({}, {}))
+        again, _ = self.transcriber(["two", "three"])
+        self.assertEqual(again.run_once(), 2)
+
     def test_transcriptions_are_searchable_and_labelled(self) -> None:
         transcriber, _ = self.transcriber(["Chebyshev inequality", "Exchangeability"])
         transcriber.run_once()
@@ -1510,6 +1519,13 @@ class PageImageTests(unittest.TestCase):
         self.assertIn("Chebyshev inequality", result["content"][1]["text"])
         status = json.loads(self.call_tool("canvas_status")["content"][0]["text"])
         self.assertEqual(status["courses"][0]["transcribed_pages"], 2)
+        # Text reads carry them too, after the extracted text.
+        (self.data / "text").mkdir()
+        (self.data / "text/3.json").write_text(json.dumps({"pages": ["typed", "", ""]}))
+        text = self.call(file_id=3, mode="text", first_page=3)
+        self.assertIn("Exchangeability", text["content"][1]["text"])
+        page = text["structuredContent"]["returned_pages"][0]
+        self.assertEqual(page["transcribed_by"], "qwen-test")
 
     def test_document_mode_and_image_files(self) -> None:
         document = self.call(file_id=3, mode="document")
