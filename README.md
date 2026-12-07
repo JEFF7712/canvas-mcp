@@ -103,7 +103,9 @@ that are not files have their kind as type (`page`, `assignment`,
 finds practice questions without spoiling them, and `folder` narrows to one
 folder. `get_course_overview` pairs each paper with its key by name
 (`PS01.pdf` with `PS01_Key.pdf`, `Midterm 1 Spring 2026.pdf` with
-`Midterm 1 Solutions S26.pdf`) and keeps old papers apart from this term's.
+`Midterm 1 Solutions S26.pdf`) and keeps old papers apart from this term's. Once
+lectures are transcribed, each lists `topics` gathered from the model's
+transcriptions, a map of which lecture covered what.
 
 Images embedded in pages, assignments, announcements, discussions and the
 syllabus are listed under `images` with their `file_id` (Canvas caches
@@ -138,6 +140,7 @@ or a hosted API), the sync worker transcribes them in a background thread:
 
 - Only pages whose extracted text is missing or unusable are sent:
   handwriting and scans first, then drawings or annotations beside typed text.
+  Courses go in order of their next exam, and lectures before other files.
 - Each transcription is cached under the page image's SHA-256, the model and
   the prompt version, so unchanged pages, and the same page inside a combined
   deck, are never sent twice. A page the endpoint refuses is skipped, not
