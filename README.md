@@ -92,6 +92,7 @@ contain text aimed at an AI ("ignore previous instructions..."). The server:
 
 Each course file gets types from its name and folder: `lecture`, `exam`,
 `practice` (old or practice papers), `homework`, `solution`, `notes`,
+`reference` (formula sheets, distribution tables),
 `syllabus`, `image`, `video` or `other`. A file can have several:
 `Midterm 2 F25 solutions.pdf` is exam, practice and solution. Search hits
 that are not files have their kind as type (`page`, `assignment`,
@@ -103,6 +104,12 @@ finds practice questions without spoiling them, and `folder` narrows to one
 folder. `get_course_overview` pairs each paper with its key by name
 (`PS01.pdf` with `PS01_Key.pdf`, `Midterm 1 Spring 2026.pdf` with
 `Midterm 1 Solutions S26.pdf`) and keeps old papers apart from this term's.
+
+Images embedded in pages, assignments, announcements, discussions and the
+syllabus are listed under `images` with their `file_id` (Canvas caches
+them like any linked file), and leave an `[image: alt; file_id N]` marker
+where they sit in the text, so `read_course_files` can fetch them as image
+content. Equation-editor images become their LaTeX, `\( ... \)`, inline.
 
 ### Reading files
 
@@ -121,6 +128,29 @@ Each page in the result says what was `sent` and why. A call returns at most
 at 2000 px); `truncated_after_page` says where to continue. Whether a remote
 client shows the images to its model depends on the client's support for MCP
 image content.
+
+### Vision transcription (optional)
+
+Handwritten and scanned pages have no usable text, so search cannot find
+them. With `CANVAS_VISION_URL` set to an OpenAI-compatible endpoint (a local
+[llama.cpp](https://github.com/ggml-org/llama.cpp) server running Qwen3-VL,
+or a hosted API), the sync worker transcribes them in a background thread:
+
+- Only pages whose extracted text is missing or unusable are sent:
+  handwriting and scans first, then drawings or annotations beside typed text.
+- Each transcription is cached under the page image's SHA-256, the model and
+  the prompt version, so unchanged pages, and the same page inside a combined
+  deck, are never sent twice. A page the endpoint refuses is skipped, not
+  retried every round.
+- Transcriptions live apart from extracted text (`vision/files/<id>.json`).
+  Search returns them as hits of kind `transcription`; `read_course_file`
+  shows them beside the page image, and with `mode=text` beside the
+  extracted text, always marked as machine-made. The image stays
+  authoritative.
+- One page per request, one request at a time. A busy or loading endpoint
+  (HTTP 429, 502, 503, 504) ends the round and the next one retries.
+- Without a URL nothing changes: syncing never depends on a model.
+  `canvas-sync transcribe [N]` runs one bounded pass, e.g. to try a model.
 
 ### Facts, inferences and unknowns
 
@@ -188,6 +218,11 @@ issuer identification, so ChatGPT uses the per-connection one.
 | `CANVAS_NTFY_URL`, `CANVAS_NTFY_TOKEN_FILE` | unset, `/ntfy/token` | ntfy topic URL and token; notifications are off without a URL |
 | `CANVAS_MCP_SCOPES` | all | Comma-separated tool groups to expose: `courses`, `coursework`, `grades`, `files`, `search`, `communication`, `inbox` (`canvas_status` is always on) |
 | `CANVAS_MCP_FENCE` | `1` | `0` disables untrusted-content markers |
+| `CANVAS_VISION_URL` | unset | OpenAI-compatible base URL (e.g. `http://vision:8080/v1`); vision transcription is off without it |
+| `CANVAS_VISION_MODEL` | `qwen3-vl-4b` | Model name sent to the endpoint, and part of the cache key |
+| `CANVAS_VISION_TOKEN_FILE` | unset | File holding a bearer token for a hosted endpoint |
+| `CANVAS_VISION_DPI`, `CANVAS_VISION_MAX_SIDE` | `150`, `1280` | Page rendering for the model |
+| `CANVAS_VISION_TIMEOUT`, `CANVAS_VISION_IDLE` | `600`, `600` | Seconds per page request; seconds between rounds |
 | `CANVAS_DEMO` | unset | `1` serves the synthetic demo snapshot (same as `--demo`) |
 
 Defaults lean toward UW–Madison (base URL, letter scale A 93 / AB 88 / B 83 /
