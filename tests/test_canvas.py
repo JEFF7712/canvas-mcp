@@ -31,6 +31,7 @@ canvas_sync: Any = importlib.import_module("canvas_sync")
 canvas_notify: Any = importlib.import_module("canvas_notify")
 canvas_pdf: Any = importlib.import_module("canvas_pdf")
 canvas_semantic: Any = importlib.import_module("canvas_semantic")
+canvas_vision: Any = importlib.import_module("canvas_vision")
 
 
 NOW = dt.datetime(2026, 11, 29, 18, 0, tzinfo=dt.UTC)
@@ -1449,6 +1450,66 @@ class PageImageTests(unittest.TestCase):
         self.assertEqual(result["structuredContent"]["images_sent"], 3)
         self.assertNotIn("truncated_after_page", files[0])
         self.assertEqual(files[1]["truncated_after_page"], 2)
+
+    def transcriber(self, replies: list[Any]) -> tuple[Any, list[Any]]:
+        """A transcriber whose endpoint answers from replies in order: a
+        string is a transcription, an int an HTTP error status."""
+        requests: list[Any] = []
+
+        def opener(request: Any, timeout: float) -> Response:
+            requests.append(json.loads(request.data))
+            reply = replies.pop(0)
+            if isinstance(reply, int):
+                raise urllib.error.HTTPError(
+                    request.full_url, reply, "refused", Message(), None
+                )
+            return Response({"choices": [{"message": {"content": reply}}]})
+
+        settings = canvas_vision.Settings("http://vision:8080/v1", "qwen-test")
+        return (
+            canvas_vision.Transcriber(settings, self.data, ROOT / "vendor", opener),
+            requests,
+        )
+
+    def test_vision_transcribes_unreadable_pages_once(self) -> None:
+        transcriber, requests = self.transcriber(
+            ["Lecture 34: Markov, Chebyshev, LLN, CLT", 500]
+        )
+        # Page 1 is typed text; pages 2 and 3 are ink.
+        self.assertEqual(transcriber.run_once(), 1)
+        self.assertEqual(len(requests), 2)
+        prompt = requests[0]["messages"][0]["content"]
+        self.assertEqual(prompt[1]["image_url"]["url"][:22], "data:image/png;base64,")
+        record = json.loads((self.data / "vision/files/3.json").read_text())
+        self.assertEqual(record["needs"], {"2": 1, "3": 1})
+        self.assertEqual(record["failed"], {"3": "HTTP 500"})
+        # Nothing left to do; a refused page is not retried every round.
+        self.assertEqual(transcriber.run_once(), 0)
+        # A new record (file changed) reuses the cached transcription of an
+        # identical page image instead of asking the model again.
+        (self.data / "vision/files/3.json").unlink()
+        again, more = self.transcriber(["page three"])
+        self.assertEqual(again.run_once(), 2)
+        self.assertEqual(len(more), 1)
+
+    def test_transcriptions_are_searchable_and_labelled(self) -> None:
+        transcriber, _ = self.transcriber(["Chebyshev inequality", "Exchangeability"])
+        transcriber.run_once()
+        loader = canvas_data.transcript_loader(self.data)
+        snapshot = json.loads((self.data / "snapshot.json").read_text())
+        hits = canvas_data.search_materials(
+            snapshot, "exchangeability", mode="keyword", transcripts=loader
+        )
+        self.assertEqual(
+            [(h["kind"], h["page_number"]) for h in hits], [("transcription", 3)]
+        )
+        result = self.call(file_id=3, first_page=2, last_page=2)
+        page = result["structuredContent"]["returned_pages"][0]
+        self.assertEqual(page["transcribed_by"], "qwen-test")
+        self.assertIn("machine transcription", result["content"][1]["text"])
+        self.assertIn("Chebyshev inequality", result["content"][1]["text"])
+        status = json.loads(self.call_tool("canvas_status")["content"][0]["text"])
+        self.assertEqual(status["courses"][0]["transcribed_pages"], 2)
 
     def test_document_mode_and_image_files(self) -> None:
         document = self.call(file_id=3, mode="document")

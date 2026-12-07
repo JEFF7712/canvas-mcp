@@ -129,6 +129,26 @@ at 2000 px); `truncated_after_page` says where to continue. Whether a remote
 client shows the images to its model depends on the client's support for MCP
 image content.
 
+### Vision transcription (optional)
+
+Handwritten and scanned pages have no usable text, so search cannot find
+them. With `CANVAS_VISION_URL` set to an OpenAI-compatible endpoint (a local
+[llama.cpp](https://github.com/ggml-org/llama.cpp) server running Qwen3-VL,
+or a hosted API), the sync worker transcribes them in a background thread:
+
+- Only pages whose extracted text is missing or unusable are sent:
+  handwriting and scans first, then drawings or annotations beside typed text.
+- Each transcription is cached under the page image's SHA-256, the model and
+  the prompt version, so unchanged pages, and the same page inside a combined
+  deck, are never sent twice. A page the endpoint refuses is skipped, not
+  retried every round.
+- Transcriptions live apart from extracted text (`vision/files/<id>.json`).
+  Search returns them as hits of kind `transcription`; `read_course_file`
+  shows them beside the page image, marked as machine-made. The image stays
+  authoritative.
+- Without a URL nothing changes: syncing never depends on a model.
+  `canvas-sync transcribe [N]` runs one bounded pass, e.g. to try a model.
+
 ### Facts, inferences and unknowns
 
 Tools keep three things apart, so an agent does not present a guess as fact:
@@ -195,6 +215,11 @@ issuer identification, so ChatGPT uses the per-connection one.
 | `CANVAS_NTFY_URL`, `CANVAS_NTFY_TOKEN_FILE` | unset, `/ntfy/token` | ntfy topic URL and token; notifications are off without a URL |
 | `CANVAS_MCP_SCOPES` | all | Comma-separated tool groups to expose: `courses`, `coursework`, `grades`, `files`, `search`, `communication`, `inbox` (`canvas_status` is always on) |
 | `CANVAS_MCP_FENCE` | `1` | `0` disables untrusted-content markers |
+| `CANVAS_VISION_URL` | unset | OpenAI-compatible base URL (e.g. `http://vision:8080/v1`); vision transcription is off without it |
+| `CANVAS_VISION_MODEL` | `qwen3-vl-4b-instruct` | Model name sent to the endpoint, and part of the cache key |
+| `CANVAS_VISION_TOKEN_FILE` | unset | File holding a bearer token for a hosted endpoint |
+| `CANVAS_VISION_DPI`, `CANVAS_VISION_MAX_SIDE` | `150`, `1280` | Page rendering for the model |
+| `CANVAS_VISION_TIMEOUT`, `CANVAS_VISION_IDLE` | `600`, `600` | Seconds per page request; seconds between rounds |
 | `CANVAS_DEMO` | unset | `1` serves the synthetic demo snapshot (same as `--demo`) |
 
 Defaults lean toward UW–Madison (base URL, letter scale A 93 / AB 88 / B 83 /

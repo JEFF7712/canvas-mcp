@@ -312,6 +312,8 @@ TOOLS: list[dict[str, Any]] = [
             "and why. mode=image or both forces page images, text forces "
             "extracted text only, document returns the whole file (up to 10 MiB). "
             "Images are limited per call: continue from truncated_after_page. "
+            "Image pages may carry a machine transcription; the image is "
+            "authoritative. "
             "Narrow long documents with first_page/last_page."
         ),
         "inputSchema": _schema(
@@ -394,6 +396,8 @@ TOOLS: list[dict[str, Any]] = [
             "hits carry a confidence (high/medium/low), and queries made only of "
             "words the model does not know return no semantic hits. Identical "
             "text in several files is one hit listing the others in also_in. "
+            "Hits of kind 'transcription' matched a vision model's transcription of "
+            "a handwritten or scanned page: read that page to confirm. "
             "File hits carry types; resource_types=['exam'] with "
             "exclude_types=['solution'] finds exam questions without their answers."
         ),
@@ -653,6 +657,7 @@ class Server:
         self.tools = enabled_tools(scopes)
         self.fenced = fenced
         self.file_text = data.file_text_loader(data_dir)
+        self.transcripts = data.transcript_loader(data_dir)
         self.semantic_index = semantic.Index(
             data_dir,
             Path(
@@ -714,6 +719,9 @@ class Server:
             "cached": sum(bool(f.get("local_path")) for f in files),
             "documents": len(extractable),
             "text_extracted": extracted,
+            "transcribed_pages": sum(
+                len((self.transcripts(f) or {}).get("pages", {})) for f in extractable
+            ),
         }
         if course.get("errors"):
             coverage["errors"] = course["errors"]
@@ -893,6 +901,7 @@ class Server:
                 data.find_course(snapshot, args["course"]),
                 now,
                 self.file_text,
+                self.transcripts,
             )
         elif name == "search_course_materials":
             index = self.semantic_index if self.semantic_index.available() else None
@@ -908,6 +917,7 @@ class Server:
                 args.get("resource_types") or None,
                 args.get("exclude_types") or None,
                 args.get("folder") or None,
+                self.transcripts,
             )
         elif name == "get_exam_schedule":
             result = data.exam_schedule(
@@ -1072,6 +1082,7 @@ class Server:
                 return self.text_pages(entry, info, first_page, last_page)
             raise ToolError(f"PDF page rendering is unavailable: {error}") from error
         cached = self.file_text(entry)
+        transcript = self.transcripts(entry) or {"pages": {}}
         content: list[dict[str, Any]] = []
         returned: list[dict[str, Any]] = []
         chunks: list[str] = []
@@ -1103,6 +1114,7 @@ class Server:
                         else:
                             sent, reason = mode, "requested"
                         png, width, height = b"", 0, 0
+                        machine: str | None = None
                         if sent != "text":
                             if budget["images"] <= 0:
                                 info["truncated_after_page"] = number - 1
@@ -1114,6 +1126,13 @@ class Server:
                                 info["truncated_after_page"] = number - 1
                                 break
                         body = text if sent != "image" else "[page image follows]"
+                        if png:
+                            machine = transcript["pages"].get(number)
+                        if machine:
+                            body += (
+                                f"\n[{data.TRANSCRIPT_NOTE} "
+                                f"({transcript['model']})]\n{machine}"
+                            )
                         chunk = f"--- page {number} ---\n{body}"
                         if returned and size + len(chunk) > MAX_TEXT_CHARS:
                             info["truncated_after_page"] = number - 1
@@ -1129,6 +1148,9 @@ class Server:
                     size += len(chunk)
                     if sent != "image":
                         record["text"] = text
+                    if machine:
+                        record["transcription"] = machine
+                        record["transcribed_by"] = transcript["model"]
                     if png:
                         record["image"] = {"width": width, "height": height}
                         content.append({"type": "text", "text": "\n".join(chunks)})

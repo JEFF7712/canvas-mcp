@@ -28,6 +28,7 @@ py-modules = [
     "canvas_pdf",
     "canvas_semantic",
     "canvas_sync",
+    "canvas_vision",
 ]
 
 [tool.ruff]

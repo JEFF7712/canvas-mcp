@@ -290,6 +290,37 @@ def short_code(course: dict[str, Any]) -> str:
     return f"{match.group(1)} {match.group(2)}" if match else code
 
 
+# (file entry) -> {"model": ..., "pages": {page number: text}}, or None.
+Transcripts = Callable[[dict[str, Any]], dict[str, Any] | None]
+TRANSCRIPT_NOTE = (
+    "machine transcription of the page image; may contain errors, the page "
+    "itself is authoritative"
+)
+
+
+def transcript_loader(data_dir: Path) -> Transcripts:
+    """Reads the vision model's page transcriptions (vision/files/<id>.json),
+    ignoring any made for an older version of the file."""
+
+    def load(entry: dict[str, Any]) -> dict[str, Any] | None:
+        try:
+            record = json.loads(
+                (data_dir / "vision" / "files" / f"{int(entry['id'])}.json").read_text()
+            )
+        except (FileNotFoundError, ValueError):
+            return None
+        if record.get("updated_at") != entry.get("updated_at") or not record.get(
+            "pages"
+        ):
+            return None
+        return {
+            "model": record.get("model"),
+            "pages": {int(n): text for n, text in record["pages"].items()},
+        }
+
+    return load
+
+
 def file_text_loader(data_dir: Path) -> FileText:
     """Reads the per-page text the sync worker extracted into text/<id>.json."""
 
@@ -1722,6 +1753,7 @@ def course_overview(
     course: dict[str, Any],
     now: dt.datetime,
     file_text: FileText | None = None,
+    transcripts: Transcripts | None = None,
 ) -> dict[str, Any]:
     """Everything a study session starts from, in one call: lectures in
     order, exams and homework paired with their solutions, the syllabus,
@@ -1737,13 +1769,15 @@ def course_overview(
     lectures, notes, syllabus, reference = [], [], [], []
     other = media = 0
     papers: dict[str, dict[str, dict[str, Any]]] = {"exam": {}, "homework": {}}
-    cached = extracted = pages = 0
+    cached = extracted = pages = transcribed = 0
     for item in seen.values():
         f, types = item["entry"], item["types"]
         text = file_text(f) if file_text and f.get("local_path") else None
         cached += bool(f.get("local_path"))
         extracted += text is not None
         pages += len(text or [])
+        transcript = (transcripts(f) if transcripts else None) or {}
+        transcribed += len(transcript.get("pages", {}))
         brief: dict[str, Any] = {"file_id": f["id"], "name": f.get("display_name")}
         if text is not None:
             brief["pages"] = len(text)
@@ -1795,6 +1829,7 @@ def course_overview(
             "cached": cached,
             "text_extracted": extracted,
             "extracted_pages": pages,
+            "transcribed_pages": transcribed,
         },
         "hint": (
             "Read files with read_course_file; filter search_course_materials "
@@ -1975,7 +2010,10 @@ def recent_changes(
 
 
 def documents(
-    snapshot: dict[str, Any], course: dict[str, Any], file_text: FileText | None
+    snapshot: dict[str, Any],
+    course: dict[str, Any],
+    file_text: FileText | None,
+    transcripts: Transcripts | None = None,
 ) -> list[tuple[str, str, str, dict[str, Any]]]:
     """(kind, title, text, reference) for everything searchable in one course."""
     docs: list[tuple[str, str, str, dict[str, Any]]] = [
@@ -2059,6 +2097,20 @@ def documents(
                     {**reference, "page_number": number},
                 )
             )
+        transcript = (transcripts(f) if transcripts else None) or {}
+        for number, text in sorted(transcript.get("pages", {}).items()):
+            docs.append(
+                (
+                    "transcription",
+                    f"{name} p.{number}",
+                    text,
+                    {
+                        **reference,
+                        "page_number": number,
+                        "transcribed_by": transcript.get("model"),
+                    },
+                )
+            )
     return docs
 
 
@@ -2085,6 +2137,7 @@ def search_materials(
     resource_types: list[str] | None = None,
     exclude_types: list[str] | None = None,
     folder: str | None = None,
+    transcripts: Transcripts | None = None,
 ) -> list[dict[str, Any]]:
     """Keyword, semantic or hybrid (reciprocal-rank fusion of both) search.
 
@@ -2116,7 +2169,11 @@ def search_materials(
         []
         if mode == "semantic" and semantic
         else _distinct(
-            [h for h in _keyword_hits(courses, snapshot, query, file_text) if keep(h)]
+            [
+                h
+                for h in _keyword_hits(courses, snapshot, query, file_text, transcripts)
+                if keep(h)
+            ]
         )
     )
     if semantic is None or mode == "keyword":
@@ -2210,13 +2267,16 @@ def _keyword_hits(
     snapshot: dict[str, Any],
     query: str,
     file_text: FileText | None,
+    transcripts: Transcripts | None = None,
 ) -> list[dict[str, Any]]:
     terms = [t for t in re.findall(r"\w+", query.lower()) if len(t) > 1]
     if not terms:
         raise CanvasLookupError("search needs at least one word")
     hits = []
     for c in courses:
-        for kind, title, text, reference in documents(snapshot, c, file_text):
+        for kind, title, text, reference in documents(
+            snapshot, c, file_text, transcripts
+        ):
             haystack_title = title.lower()
             haystack = text.lower()
             score = 0
