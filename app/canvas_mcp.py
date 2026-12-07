@@ -671,6 +671,7 @@ class Server:
         return snapshot
 
     def status(self) -> dict[str, Any]:
+        status: dict[str, Any]
         try:
             status = json.loads((self.data_dir / "status.json").read_text())
         except (FileNotFoundError, ValueError):
