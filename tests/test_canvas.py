@@ -1754,6 +1754,68 @@ class ResourceTests(unittest.TestCase):
         )
         self.assertEqual([h["file_id"] for h in hits], [703])
 
+    def test_transcription_queue_starts_with_the_nearest_exam(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        data_dir = Path(temporary.name)
+
+        def course(code: str, names: list[str]) -> dict[str, Any]:
+            return {
+                "id": len(code),
+                "course_code": code,
+                "files": [
+                    {
+                        "id": hash((code, n)) % 10**6,
+                        "display_name": n,
+                        "content_type": "application/pdf",
+                        "local_path": f"files/{n}",
+                    }
+                    for n in names
+                ],
+            }
+
+        chem = course("FA26 CHEM 562 001", ["CHEM562_F2026_L1.pdf"])
+        math_ = course(
+            "FA26 MATH 431 001", ["HW 2 sol.pdf", "Lecture 10.pdf", "Lecture 2.pdf"]
+        )
+        (data_dir / "snapshot.json").write_text(
+            json.dumps({"schema": canvas_data.SCHEMA, "courses": [chem, math_]})
+        )
+        original = canvas_data.exam_schedule
+        canvas_data.exam_schedule = lambda *a, **k: {
+            "exams": [
+                {"course": "FA26 CHEM 562 001", "date": "2026-12-16"},
+                {"course": "FA26 MATH 431 001", "date": "2026-12-12"},
+            ]
+        }
+        self.addCleanup(setattr, canvas_data, "exam_schedule", original)
+        settings = canvas_vision.Settings("http://vision/v1", "m")
+        transcriber = canvas_vision.Transcriber(settings, data_dir, ROOT / "vendor")
+        self.assertEqual(
+            [f["display_name"] for f in transcriber.files()],
+            ["Lecture 2.pdf", "Lecture 10.pdf", "HW 2 sol.pdf", "CHEM562_F2026_L1.pdf"],
+        )
+
+    def test_overview_lists_topics_from_transcriptions(self) -> None:
+        course = study_course()
+        pages = {
+            1: "# Tail bounds\n...\nTopics: Markov inequality, Chebyshev inequality",
+            2: "Topics: Chebyshev inequality, law of large numbers.",
+        }
+
+        def transcripts(entry: dict[str, Any]) -> dict[str, Any] | None:
+            return {"model": "m", "pages": pages} if entry["id"] == 701 else None
+
+        overview = canvas_data.course_overview(
+            {"courses": [course]}, course, NOW, None, transcripts
+        )
+        lecture = next(x for x in overview["lectures"] if x["file_id"] == 701)
+        self.assertEqual(
+            lecture["topics"],
+            ["Markov inequality", "Chebyshev inequality", "law of large numbers"],
+        )
+        self.assertEqual(lecture["transcribed_pages"], 2)
+
     def test_overview_orders_lectures_and_pairs_solutions(self) -> None:
         course = study_course()
         overview = canvas_data.course_overview(
