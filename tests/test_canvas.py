@@ -1801,6 +1801,8 @@ class ResourceTests(unittest.TestCase):
         pages = {
             1: "# Tail bounds\n...\nTopics: Markov inequality, Chebyshev inequality",
             2: "Topics: Chebyshev inequality, law of large numbers.",
+            # Formulas in the list are not topics, and their commas do not split.
+            3: "Topics: $[0, 1]$, [], \\P(X \\leq k), e, Bayes' theorem",
         }
 
         def transcripts(entry: dict[str, Any]) -> dict[str, Any] | None:
@@ -1812,9 +1814,14 @@ class ResourceTests(unittest.TestCase):
         lecture = next(x for x in overview["lectures"] if x["file_id"] == 701)
         self.assertEqual(
             lecture["topics"],
-            ["Markov inequality", "Chebyshev inequality", "law of large numbers"],
+            [
+                "Markov inequality",
+                "Chebyshev inequality",
+                "law of large numbers",
+                "Bayes' theorem",
+            ],
         )
-        self.assertEqual(lecture["transcribed_pages"], 2)
+        self.assertEqual(lecture["transcribed_pages"], 3)
 
     def test_overview_orders_lectures_and_pairs_solutions(self) -> None:
         course = study_course()
