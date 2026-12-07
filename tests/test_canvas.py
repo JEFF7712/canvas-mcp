@@ -3,6 +3,7 @@ import datetime as dt
 import fcntl
 import hashlib
 import importlib
+import importlib.util
 import io
 import json
 import math
@@ -12,6 +13,7 @@ import tempfile
 import unittest
 import urllib.error
 import urllib.parse
+import zipfile
 from email.message import Message
 from pathlib import Path
 from typing import Any, ClassVar
@@ -27,6 +29,7 @@ canvas_demo: Any = importlib.import_module("canvas_demo")
 canvas_mcp: Any = importlib.import_module("canvas_mcp")
 canvas_sync: Any = importlib.import_module("canvas_sync")
 canvas_notify: Any = importlib.import_module("canvas_notify")
+canvas_pdf: Any = importlib.import_module("canvas_pdf")
 canvas_semantic: Any = importlib.import_module("canvas_semantic")
 
 
@@ -381,15 +384,19 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(snapshot["inbox"], [])
 
     def test_installed_pypdf_is_used_without_a_vendor_manifest(self) -> None:
-        saved = canvas_sync._pypdf
-        canvas_sync._pypdf = None
-        self.addCleanup(setattr, canvas_sync, "_pypdf", saved)
+        self.fresh_modules()
         empty = self.root / "no-deps"
         empty.mkdir()
-        original = canvas_sync.importlib.import_module
-        canvas_sync.importlib.import_module = lambda name: f"installed {name}"
-        self.addCleanup(setattr, canvas_sync.importlib, "import_module", original)
-        self.assertEqual(canvas_sync.load_pypdf(empty), "installed pypdf")
+        original = canvas_pdf.importlib.import_module
+        canvas_pdf.importlib.import_module = lambda name: f"installed {name}"
+        self.addCleanup(setattr, canvas_pdf.importlib, "import_module", original)
+        self.assertEqual(canvas_pdf.load(empty, "pypdf"), "installed pypdf")
+
+    def fresh_modules(self) -> None:
+        saved = dict(canvas_pdf._modules)
+        canvas_pdf._modules.clear()
+        self.addCleanup(canvas_pdf._modules.update, saved)
+        self.addCleanup(canvas_pdf._modules.clear)
 
     def test_calendar_and_feedback_are_attached(self) -> None:
         api, opener = client(self.routes())
@@ -619,28 +626,107 @@ class SyncTests(unittest.TestCase):
         deps.mkdir()
         (deps / "fake.whl").write_bytes(b"tampered")
         (deps / "manifest.json").write_text(
-            json.dumps([{"filename": "fake.whl", "sha256": "0" * 64}])
+            json.dumps([{"name": "pypdf", "filename": "fake.whl", "sha256": "0" * 64}])
         )
-        saved = canvas_sync._pypdf
-        canvas_sync._pypdf = None
-        self.addCleanup(setattr, canvas_sync, "_pypdf", saved)
+        self.fresh_modules()
         with self.assertRaisesRegex(RuntimeError, "digest mismatch"):
-            canvas_sync.load_pypdf(deps)
+            canvas_pdf.load(deps, "pypdf")
+
+    def test_native_wheels_are_fetched_checked_and_unpacked(self) -> None:
+        wheel = io.BytesIO()
+        with zipfile.ZipFile(wheel, "w") as archive:
+            archive.writestr("fakepdfium/__init__.py", "RENDERS = True\n")
+        body = wheel.getvalue()
+        deps = self.root / "deps"
+        deps.mkdir()
+        entry = {
+            "name": "fakepdfium",
+            "filename": "fakepdfium-1-py3-none-linux.whl",
+            "url": "https://files.example/fakepdfium.whl",
+            "sha256": hashlib.sha256(body).hexdigest(),
+            "fetch": True,
+        }
+        (deps / "manifest.json").write_text(json.dumps([entry]))
+        fetched = self.root / "data/deps"
+        urls: list[str] = []
+        original = canvas_pdf.urllib.request.urlopen
+
+        def urlopen(url: str, timeout: float) -> Response:
+            urls.append(url)
+            return Response(body)
+
+        canvas_pdf.urllib.request.urlopen = urlopen
+        self.addCleanup(setattr, canvas_pdf.urllib.request, "urlopen", original)
+        self.fresh_modules()
+        self.addCleanup(sys.modules.pop, "fakepdfium", None)
+        self.addCleanup(lambda: sys.path.remove(str(fetched / entry["sha256"][:32])))
+        self.assertEqual(canvas_pdf.fetch(deps, fetched), 1)
+        self.assertEqual(canvas_pdf.fetch(deps, fetched), 0)
+        self.assertEqual(urls, [entry["url"]])
+        self.assertTrue(canvas_pdf.load(deps, "fakepdfium", fetched).RENDERS)
+        # A wheel with another digest is refused and leaves nothing behind.
+        (deps / "manifest.json").write_text(json.dumps([{**entry, "sha256": "0" * 64}]))
+        with self.assertRaisesRegex(RuntimeError, "digest check"):
+            canvas_pdf.fetch(deps, fetched)
+        self.assertEqual(
+            sorted(p.name for p in fetched.iterdir()), [entry["sha256"][:32]]
+        )
+
+    def test_wheels_for_another_machine_are_skipped(self) -> None:
+        deps = self.root / "deps"
+        deps.mkdir()
+        (deps / "manifest.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "name": "pypdfium2",
+                        "machine": "not-this-machine",
+                        "filename": "absent.whl",
+                        "sha256": "0" * 64,
+                    }
+                ]
+            )
+        )
+        self.fresh_modules()
+        original = canvas_pdf.importlib.import_module
+        canvas_pdf.importlib.import_module = lambda name: f"installed {name}"
+        self.addCleanup(setattr, canvas_pdf.importlib, "import_module", original)
+        self.assertEqual(canvas_pdf.load(deps, "pypdfium2"), "installed pypdfium2")
 
 
 def minimal_pdf(text: str) -> bytes:
     """A one-page PDF with a single line of Helvetica text."""
-    stream = f"BT /F1 12 Tf 72 720 Td ({text}) Tj ET".encode()
+    return pdf_document(f"BT /F1 12 Tf 72 720 Td ({text}) Tj ET".encode())
+
+
+def ink(strokes: int) -> bytes:
+    """Short pen strokes, the way tablet apps export handwriting."""
+    return b" ".join(
+        b"%d %d m %d %d l S"
+        % (50 + i % 40 * 12, 700 - i // 40 * 20, 58 + i % 40 * 12, 690 - i // 40 * 20)
+        for i in range(strokes)
+    )
+
+
+def pdf_document(*streams: bytes) -> bytes:
+    """A letter-size PDF with one page per content stream."""
+    count = len(streams)
+    kids = " ".join(f"{3 + 2 * i} 0 R" for i in range(count)).encode()
+    font = 3 + 2 * count
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
-        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        (
-            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
-            b"/Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>"
-        ),
-        b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream",
-        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        b"<< /Type /Pages /Kids [%s] /Count %d >>" % (kids, count),
     ]
+    for number, stream in enumerate(streams):
+        objects.append(
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            b"/Resources << /Font << /F1 %d 0 R >> >> /Contents %d 0 R >>"
+            % (font, 4 + 2 * number)
+        )
+        objects.append(
+            b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream"
+        )
+    objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
     out = bytearray(b"%PDF-1.4\n")
     offsets = []
     for number, body in enumerate(objects, 1):
@@ -1189,6 +1275,161 @@ class McpTests(unittest.TestCase):
         result = self.call("list_courses")
         self.assertTrue(result["isError"])
         self.assertIn("canvas_status", result["content"][0]["text"])
+
+
+TYPED = (
+    "Lecture 12: the Carnot cycle. A reversible engine between two reservoirs "
+    "has efficiency one minus the ratio of their temperatures. Entropy is a "
+    "state function, so its change over a full cycle is zero for every path. "
+    "Real engines fall short of this bound because of friction and heat leaks."
+)
+
+
+# The PDFium wheel is fetched by the sync worker, not vendored; CI installs it.
+@unittest.skipUnless(
+    importlib.util.find_spec("pypdfium2"), "pypdfium2 is not installed"
+)
+class PageImageTests(unittest.TestCase):
+    """read_course_file renders pages that text extraction cannot read."""
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.data = Path(temporary.name)
+        files = self.data / "files/101"
+        files.mkdir(parents=True)
+        pages = [
+            f"BT /F1 10 Tf 40 720 Td ({TYPED}) Tj ET".encode(),
+            b"BT /F1 12 Tf 72 740 Td (Lacture 34) Tj ET " + ink(300),
+            ink(300),
+        ]
+        (files / "3-lecture.pdf").write_bytes(pdf_document(*pages))
+        (files / "4-board.png").write_bytes(b"\x89PNG\r\n\x1a\nfake")
+        course = {
+            **COURSE,
+            "files": [
+                {
+                    "id": 3,
+                    "display_name": "lecture.pdf",
+                    "content_type": "application/pdf",
+                    "local_path": "files/101/3-lecture.pdf",
+                },
+                {
+                    "id": 4,
+                    "display_name": "board.png",
+                    "content_type": "image/png",
+                    "local_path": "files/101/4-board.png",
+                },
+            ],
+        }
+        (self.data / "snapshot.json").write_text(
+            json.dumps(
+                {
+                    "schema": canvas_data.SCHEMA,
+                    "synced_at": NOW.isoformat(),
+                    "courses": [course],
+                    "missing": [],
+                }
+            )
+        )
+        self.server = canvas_mcp.Server(
+            self.data, clock=lambda: NOW, deps=ROOT / "vendor"
+        )
+
+    def call(self, **arguments: Any) -> dict[str, Any]:
+        reply = canvas_mcp.handle(
+            self.server,
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "read_course_file", "arguments": arguments},
+            },
+        )
+        assert reply is not None
+        return reply["result"]
+
+    def png(self, item: dict[str, Any]) -> tuple[int, int]:
+        self.assertEqual((item["type"], item["mimeType"]), ("image", "image/png"))
+        raw = base64.b64decode(item["data"])
+        self.assertEqual(raw[:8], b"\x89PNG\r\n\x1a\n")
+        return struct.unpack(">II", raw[16:24])
+
+    def test_auto_sends_text_for_typed_pages_and_images_for_ink(self) -> None:
+        result = self.call(file_id=3)
+        header = result["structuredContent"]
+        self.assertEqual(
+            [(p["page_number"], p["sent"]) for p in header["pages"]],
+            [(1, "text"), (2, "image"), (3, "image")],
+        )
+        kinds = [item["type"] for item in result["content"]]
+        self.assertEqual(kinds, ["text", "text", "image", "text", "image"])
+        self.assertIn("Carnot cycle", result["content"][1]["text"])
+        # The garbled OCR line is not passed off as the page's content.
+        self.assertNotIn("Lacture", json.dumps(result["content"][1:]))
+        # 150 dpi on letter paper; PDFium may round the height up a pixel.
+        self.assertEqual(self.png(result["content"][2])[0], 1275)
+
+    def test_both_and_image_modes_and_dpi(self) -> None:
+        both = self.call(file_id=3, mode="both", first_page=1, last_page=1, dpi=72)
+        self.assertIn("Carnot", both["content"][1]["text"])
+        self.assertEqual(self.png(both["content"][2])[0], 612)
+        image = self.call(file_id=3, mode="image", last_page=1)
+        self.assertNotIn("Carnot", image["content"][1]["text"])
+        self.assertEqual(image["structuredContent"]["pages"][0]["sent"], "image")
+        self.assertTrue(self.call(file_id=3, dpi=600)["isError"])
+        self.assertTrue(self.call(file_id=3, mode="ocr")["isError"])
+        bad = self.call(file_id=3, first_page=4)
+        self.assertIn("pages 1-3", bad["content"][0]["text"])
+
+    def test_page_images_are_capped_per_call(self) -> None:
+        original = canvas_mcp.MAX_PAGE_IMAGES
+        canvas_mcp.MAX_PAGE_IMAGES = 1
+        self.addCleanup(setattr, canvas_mcp, "MAX_PAGE_IMAGES", original)
+        header = self.call(file_id=3)["structuredContent"]
+        self.assertEqual(header["truncated_after_page"], 2)
+        self.assertEqual(len(header["pages"]), 2)
+
+    def test_document_mode_and_image_files(self) -> None:
+        document = self.call(file_id=3, mode="document")
+        self.assertEqual(
+            document["content"][1]["resource"]["mimeType"], "application/pdf"
+        )
+        board = self.call(file_id=4)["content"][1]
+        self.assertEqual((board["type"], board["mimeType"]), ("image", "image/png"))
+
+    def test_without_a_renderer_auto_falls_back_to_extracted_text(self) -> None:
+        self.server.deps = self.data / "no-deps"
+        self.server.deps.mkdir()
+        saved = dict(canvas_pdf._modules)
+        canvas_pdf._modules.clear()
+        self.addCleanup(canvas_pdf._modules.update, saved)
+        self.addCleanup(canvas_pdf._modules.clear)
+        original = canvas_pdf.importlib.import_module
+
+        def missing(name: str) -> Any:
+            raise ModuleNotFoundError(f"No module named {name!r}")
+
+        canvas_pdf.importlib.import_module = missing
+        self.addCleanup(setattr, canvas_pdf.importlib, "import_module", original)
+        (self.data / "text").mkdir()
+        (self.data / "text/3.json").write_text(json.dumps({"pages": ["a", "b", "c"]}))
+        result = self.call(file_id=3)
+        self.assertIn("images_unavailable", result["structuredContent"])
+        self.assertIn("--- page 3 ---\nc", result["content"][1]["text"])
+        self.assertTrue(self.call(file_id=3, mode="image")["isError"])
+
+    def test_classify(self) -> None:
+        blank = {"paths": 0, "images": 0, "image_coverage": 0.0}
+        inked = {"paths": 400, "images": 0, "image_coverage": 0.0}
+        scan = {"paths": 0, "images": 1, "image_coverage": 0.95}
+        self.assertEqual(canvas_pdf.classify(TYPED, blank)[0], "text")
+        self.assertEqual(canvas_pdf.classify("Lacture 34 σa CLT", inked)[0], "image")
+        self.assertEqual(canvas_pdf.classify(TYPED, scan)[0], "both")
+        self.assertEqual(canvas_pdf.classify("", scan)[0], "image")
+        self.assertEqual(
+            canvas_pdf.classify("∫ f dx = ∑ αᵢ ≤ ∞ " + TYPED, blank)[0], "both"
+        )
 
 
 TERM = {"start_at": "2026-09-02T05:00:00Z", "end_at": "2026-12-23T05:00:00Z"}
