@@ -664,6 +664,7 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(canvas_pdf.fetch(deps, fetched), 0)
         self.assertEqual(urls, [entry["url"]])
         self.assertTrue(canvas_pdf.load(deps, "fakepdfium", fetched).RENDERS)
+        self.assertEqual((fetched / entry["sha256"][:32]).stat().st_mode & 0o777, 0o755)
         # A wheel with another digest is refused and leaves nothing behind.
         (deps / "manifest.json").write_text(json.dumps([{**entry, "sha256": "0" * 64}]))
         with self.assertRaisesRegex(RuntimeError, "digest check"):
