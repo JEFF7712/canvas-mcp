@@ -37,8 +37,8 @@ canvas-mcp --demo            # stdio MCP server on a synthetic snapshot
   files, searchable by keyword and by meaning (hybrid search with a small
   static embedding model, no GPU or model server).
 - **Reads lecture recordings**: videos that pages link or embed (Kaltura
-  MediaSpace, Kaltura players, YouTube) are listed per course, and Kaltura
-  captions are fetched, searched with timestamps and readable by time range.
+  MediaSpace, Kaltura players, YouTube) are listed per course, and Kaltura and
+  YouTube captions are fetched, searched with timestamps and readable by time range.
 - **Renders pages a model has to see**: handwritten notes, scans, diagrams
   and equations lose their meaning in extracted text (a tablet export of a
   probability lecture came back as `Lacture 34 ... σa CLT`). `read_course_file`
@@ -158,7 +158,6 @@ Not covered:
   (`external_tools/retrieve?resource_link_lookup_uuid=...`) name no video
   that Canvas reveals to a student token, so they are listed with their
   titles and `transcript: null`.
-- YouTube captions are not fetched.
 - MediaSpace links name no Kaltura partner; `CANVAS_KALTURA_PARTNER` supplies
   it (UW–Madison's by default). Player and KAF URLs carry their own.
 

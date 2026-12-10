@@ -33,6 +33,7 @@ canvas_pdf: Any = importlib.import_module("canvas_pdf")
 canvas_semantic: Any = importlib.import_module("canvas_semantic")
 canvas_vision: Any = importlib.import_module("canvas_vision")
 canvas_kaltura: Any = importlib.import_module("canvas_kaltura")
+canvas_youtube: Any = importlib.import_module("canvas_youtube")
 
 
 NOW = dt.datetime(2026, 11, 29, 18, 0, tzinfo=dt.UTC)
@@ -3268,6 +3269,118 @@ class VideoTests(unittest.TestCase):
             (status["pages"], status["videos"], status["videos_with_transcripts"]),
             (1, 1, 1),
         )
+
+    def test_youtube_captions_and_status_versions(self) -> None:
+        import fcntl
+
+        xml_body = (
+            b'<?xml version="1.0" encoding="utf-8" ?>'
+            b'<timedtext format="3"><body>'
+            b'<p t="1000" d="2500">gdb <s t="500">demo</s></p>'
+            b'<p t="3500" d="1000">  </p>'
+            b'<p t="5000" d="3000">breakpoints</p>'
+            b"</body></timedtext>"
+        )
+
+        class FakeResponse:
+            def __init__(self, payload: bytes) -> None:
+                self.payload = payload
+
+            def read(self) -> bytes:
+                return self.payload
+
+            def __enter__(self) -> Any:
+                return self
+
+            def __exit__(self, *_: object) -> None:
+                return None
+
+        def yt_opener(request: Any, timeout: float = 30) -> FakeResponse:
+            if "youtubei/v1/player" in request.full_url:
+                return FakeResponse(
+                    json.dumps(
+                        {
+                            "videoDetails": {
+                                "title": "502 GDB Tutorial",
+                                "lengthSeconds": "323",
+                            },
+                            "captions": {
+                                "playerCaptionsTracklistRenderer": {
+                                    "captionTracks": [
+                                        {
+                                            "baseUrl": "https://www.youtube.com/api/timedtext?v=X-wkd_-A17E&lang=en&kind=asr",
+                                            "languageCode": "en",
+                                            "kind": "asr",
+                                            "vssId": "a.en",
+                                        }
+                                    ]
+                                }
+                            },
+                        }
+                    ).encode()
+                )
+            return FakeResponse(xml_body)
+
+        sync = SyncTests()
+        config = canvas_sync.Config()
+        config.data = self.data
+        config.deps = ROOT / "vendor"
+        routes = SyncTests.routes(sync)
+        routes["/api/v1/courses/101/pages"] = [
+            {
+                "url": "gdb",
+                "title": "GDB",
+            }
+        ]
+        routes["/api/v1/courses/101/pages/gdb"] = {
+            "url": "gdb",
+            "title": "GDB",
+            "body": '<iframe src="https://www.youtube.com/embed/X-wkd_-A17E" title="YouTube video player"></iframe>',
+        }
+        api, _ = client(routes)
+        yt = canvas_youtube.Captions(
+            self.data, canvas_youtube.Client(opener=yt_opener), NOW
+        )
+        snapshot = canvas_sync.Syncer(api, config, NOW, youtube=yt).run(None)
+        self.assertEqual(snapshot["version"], canvas_data.VERSION)
+        [video] = snapshot["courses"][0]["videos"]
+        self.assertEqual(
+            (
+                video["video_id"],
+                video["name"],
+                video["duration"],
+                video["captions"]["cues"],
+            ),
+            ("youtube-X-wkd_-A17E", "502 GDB Tutorial", 323, 2),
+        )
+        loader = canvas_data.caption_loader(self.data)
+        tr = canvas_data.video_transcript(snapshot["courses"][0], video, loader)
+        self.assertIn("[0:01] gdb demo", tr["text"])
+        self.assertIn("[0:05] breakpoints", tr["text"])
+
+        # Same-day re-ensure uses cache without hitting YouTube again.
+        before = yt.client.requests
+        yt.ensure(video)
+        self.assertEqual(yt.client.requests, before)
+
+        lock_path = self.data / "sync.lock"
+        (self.data / "snapshot.json").write_text(json.dumps(snapshot))
+        (self.data / "status.json").write_text(
+            json.dumps({"state": "ok", "sync_worker_version": canvas_data.VERSION})
+        )
+        server = canvas_mcp.Server(self.data, clock=lambda: NOW, lock_path=lock_path)
+        self.assertEqual(
+            (
+                server.status()["snapshot_version"],
+                server.status()["sync_worker_version"],
+                server.status()["sync_in_progress"],
+            ),
+            (canvas_data.VERSION, canvas_data.VERSION, False),
+        )
+        with lock_path.open("w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            self.assertTrue(server.status()["sync_in_progress"])
+            fcntl.flock(held, fcntl.LOCK_UN)
 
 
 if __name__ == "__main__":
