@@ -28,6 +28,7 @@ py-modules = [
     "canvas_notify",
     "canvas_pdf",
     "canvas_semantic",
+    "canvas_study",
     "canvas_sync",
     "canvas_vision",
     "canvas_youtube",

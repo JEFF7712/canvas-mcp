@@ -65,7 +65,7 @@ canvas-mcp --demo            # stdio MCP server on a synthetic snapshot
 | `get_assignment` | Instructions, rubric with your scores, feedback, submission status |
 | `get_feedback` | Recent instructor comments and rubric notes |
 | `get_exam_schedule`, `get_calendar` | Exams (from the calendar, assignments and syllabus text) and one timeline |
-| `get_course_overview` | Lectures, recordings, practice and solutions. Use `detail=compact` for grouped recent lectures, counts, and upcoming exams. |
+| `get_course_overview` | Lectures, recordings, practice and solutions. Use `detail=compact` for a short summary or `detail=exam_prep` for a cited study guide. |
 | `list_course_files`, `read_course_file`, `read_course_files` | Files with inferred types, read as page text, rendered page images, or the document itself; several at once with a shared image budget |
 | `read_video_transcript` | A lecture recording's captions with timestamps, whole or for a time range |
 | `search_course_materials` | Hybrid keyword + semantic search with page and timestamp citations, filterable by resource type and folder |
@@ -127,6 +127,18 @@ Coverage separates discovered, cached, stale, and known-inaccessible
 files. A denied listing can leave the total number of files unknown.
 File reads and search hits flag older cached copies while the worker
 retries an update.
+
+### Preparing for an exam
+
+Call `get_course_overview` with `detail=exam_prep` to select the next
+applicable upcoming exam. Pass its title or ISO date as `exam` to select
+another exam. The guide quotes scope stated in the sources with citations.
+If the sources don't state scope, the guide says so. Pass up to three
+`topics` to search for review and practice regardless of stated scope.
+
+Review matches cite PDF pages or recording timestamps. Historical exam
+papers are listed separately, and files classified as solutions are
+excluded. Coverage counts make missing files and transcripts visible.
 
 ### Reading files
 
@@ -322,6 +334,21 @@ python -m unittest discover -s tests -v
 The tests are offline: Canvas, Kaltura, ntfy, Cloudflare Access and the
 embedding model are all faked. A tiny generated model checks the tokenizer and index,
 and a throwaway RSA key checks JWT verification.
+
+### Retrieval benchmark
+
+Keep the answer key and captured course data outside this public repository.
+For each case record `id`, `course`, `query`, `mode`, and an `expected`
+array of exact citations such as `{"file_id": 42, "page_number": 3}`.
+Capture the top five search results in a run JSON object with
+`server_version`, `synced_at`, and `results`. Each result records the
+four case fields, `ms` (elapsed milliseconds), and the ordered `hits`
+from the MCP tool. Compare runs captured with the same queries and timing
+method:
+
+```sh
+python scripts/retrieval_benchmark.py answer-key.json baseline.json candidate.json
+```
 
 ## Credits
 
