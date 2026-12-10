@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "canvas-mcp"
-version = "0.5.4"
+version = "0.6.0"
 description = "Read-only Canvas LMS cache and MCP server for AI assistants"
 readme = "README.md"
 license = "MIT"
@@ -23,6 +23,7 @@ py-modules = [
     "canvas_client",
     "canvas_data",
     "canvas_demo",
+    "canvas_kaltura",
     "canvas_mcp",
     "canvas_notify",
     "canvas_pdf",

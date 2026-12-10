@@ -32,6 +32,7 @@ canvas_notify: Any = importlib.import_module("canvas_notify")
 canvas_pdf: Any = importlib.import_module("canvas_pdf")
 canvas_semantic: Any = importlib.import_module("canvas_semantic")
 canvas_vision: Any = importlib.import_module("canvas_vision")
+canvas_kaltura: Any = importlib.import_module("canvas_kaltura")
 
 
 NOW = dt.datetime(2026, 11, 29, 18, 0, tzinfo=dt.UTC)
@@ -460,6 +461,71 @@ class SyncTests(unittest.TestCase):
             (self.config.data / slides["local_path"]).read_bytes(), b"%PDF"
         )
         self.assertEqual(course["errors"]["module items"], "1 not accessible")
+
+    def test_pages_are_followed_from_links_when_tabs_and_modules_hide_them(
+        self,
+    ) -> None:
+        routes = self.routes()
+        routes["/api/v1/courses/101/pages"] = 404
+        routes["/api/v1/courses/101/front_page"] = {
+            "url": "schedule",
+            "title": "Schedule",
+            "body": '<a href="/courses/101/pages/lecture-notes">Notes</a>'
+            '<a href="/courses/101/pages/schedule">this page</a>',
+        }
+        routes["/api/v1/courses/101/pages/lecture-notes"] = {
+            "url": "lecture-notes",
+            "title": "Lecture notes",
+            "body": '<a href="/courses/101/files/31?verifier=x&amp;wrap=1">slides</a>'
+            '<a href="/courses/101/pages/exams">Exams</a>'
+            '<a href="/courses/202/pages/elsewhere">another course</a>'
+            '<a href="/courses/101/pages/hidden">Hidden</a>'
+            '<a href="/courses/101/pages/locked">Locked</a>',
+        }
+        routes["/api/v1/courses/101/pages/exams"] = {
+            "url": "exams",
+            "title": "Exams",
+            "body": '<a href="/courses/101/pages/lecture-notes">back</a>',
+        }
+        routes["/api/v1/courses/101/pages/hidden"] = 403
+        routes["/api/v1/courses/101/pages/locked"] = {
+            "url": "locked",
+            "locked_for_user": True,
+        }
+        routes["/api/v1/courses/101/files/31"] = {
+            "id": 31,
+            "display_name": "L9.pdf",
+            "content-type": "application/pdf",
+            "size": 4,
+            "url": "https://canvas.example.edu/files/31/download",
+        }
+        routes["/files/31/download"] = Response(b"%PDF")
+        api, opener = client(routes)
+        course = canvas_sync.Syncer(api, self.config, NOW).run(None)["courses"][0]
+        self.assertEqual(
+            [(p["url"], p["source"]) for p in course["pages"]],
+            [("lecture-notes", "linked"), ("exams", "linked")],
+        )
+        self.assertEqual(course["errors"]["linked pages"], "2 not accessible")
+        [slides] = course["files"]
+        self.assertEqual(slides["folder"], "linked from page Lecture notes")
+        fetched = [urllib.parse.urlsplit(r.full_url).path for r in opener.requests]
+        self.assertNotIn("/api/v1/courses/101/pages/schedule", fetched)
+        self.assertNotIn("/api/v1/courses/202/pages/elsewhere", fetched)
+        self.assertEqual(canvas_data.find_page(course, "schedule")["title"], "Schedule")
+
+    def test_page_links_name_this_course_only(self) -> None:
+        markup = (
+            '<a href="https://canvas.example.edu/courses/528761/pages/Lecture-Notes#w14">'
+            '</a><a href="/courses/528761/pages/exams?module_item_id=3"></a>'
+            '<a href="/courses/499402/pages/elsewhere"></a>'
+            '<a href="/courses/528761/wiki/old%20page"></a>'
+            '<a href="/courses/528761/pages/exams"></a>'
+        )
+        self.assertEqual(
+            canvas_data.linked_page_slugs(markup, 528761),
+            ["lecture-notes", "exams", "old page"],
+        )
 
     def test_unchanged_pages_are_not_refetched(self) -> None:
         routes = self.routes()
@@ -2500,6 +2566,48 @@ class SemanticTests(unittest.TestCase):
             [d["file_id"] for d in info["also_in"]], [8 if info["file_id"] == 7 else 7]
         )
 
+    def test_video_captions_are_indexed_with_times(self) -> None:
+        data_dir = self.root / "data"
+        (data_dir / "videos").mkdir(parents=True)
+        (data_dir / "videos/1_abcdefgh.json").write_text(
+            json.dumps(
+                {
+                    "caption": {"id": "c1", "updated_at": "v1"},
+                    "cues": [[0, 4000, "signal"], [754000, 758000, "handler"]],
+                }
+            )
+        )
+        video = {
+            "video_id": "1_abcdefgh",
+            "provider": "kaltura",
+            "entry_id": "1_abcdefgh",
+            "name": "Lecture 9",
+        }
+        course = {
+            **COURSE,
+            "files": [],
+            "pages": [],
+            "announcements": [],
+            "assignment_groups": [],
+            "videos": [video],
+        }
+        snapshot = {"courses": [course]}
+        self.assertEqual(canvas_semantic.build(data_dir, snapshot, self.model_dir), 1)
+        self.assertEqual(canvas_semantic.build(data_dir, snapshot, self.model_dir), 0)
+        index = canvas_semantic.Index(data_dir, self.model_dir)
+        [(_, info)] = index.search("signal handler", {101}, 5)
+        self.assertEqual(
+            (info["kind"], info["video_id"], info["start"], info["end"]),
+            ("video", "1_abcdefgh", "0:00", "12:38"),
+        )
+        hits = canvas_data.search_materials(
+            snapshot, "signal handler", semantic=index.search, mode="semantic"
+        )
+        self.assertEqual(hits[0]["title"], "Lecture 9 @ 0:00")
+        course["videos"] = []
+        canvas_semantic.build(data_dir, snapshot, self.model_dir)
+        self.assertEqual(list((data_dir / "vectors" / "videos").glob("*.json")), [])
+
     def test_model_with_another_digest_is_refused(self) -> None:
         canvas_semantic.FILES = {"tokenizer.json": "0" * 64}
         original = canvas_semantic.urllib.request.urlopen
@@ -2834,6 +2942,7 @@ class DemoTests(unittest.TestCase):
             "list_course_files": {"course": "DEMO 101"},
             "read_course_file": {"file_id": 502},
             "read_course_files": {"files": [{"file_id": 502}]},
+            "read_video_transcript": {"course": "DEMO 101", "video": "Lecture 2"},
             "get_course_overview": {"course": "DEMO 101"},
             "search_course_materials": {"query": "gear ratio"},
             "list_discussions": {"course": "DEMO 101"},
@@ -2866,6 +2975,299 @@ class DemoTests(unittest.TestCase):
         self.assertTrue(
             projection["has_unknown_scores"]
         )  # the graded-but-hidden midterm
+
+
+class KalturaOpener:
+    """Answers Kaltura API calls from canned results by service/action."""
+
+    def __init__(self, results: dict[str, Any]) -> None:
+        self.results = results
+        self.calls: list[tuple[str, dict[str, str]]] = []
+
+    def __call__(self, request: Any, timeout: float) -> Response:
+        parts = urllib.parse.urlsplit(request.full_url)
+        self.assertSafe(parts)
+        service, _, action = parts.path.split("/")[-3:]
+        params = dict(urllib.parse.parse_qsl(parts.query))
+        self.calls.append((f"{service}.{action}", params))
+        result = self.results[f"{service}.{action}"]
+        if callable(result):
+            result = result(params)
+        if isinstance(result, Exception):
+            raise result
+        return Response(result)
+
+    @staticmethod
+    def assertSafe(parts: Any) -> None:
+        assert parts.scheme == "https" and parts.hostname == "cdnapisec.kaltura.com"
+
+
+def kaltura_results(**overrides: Any) -> dict[str, Any]:
+    return {
+        "session.startWidgetSession": {"ks": "anon"},
+        "baseentry.get": {
+            "id": "1_abcdefgh",
+            "name": "Lecture 9 (Monday)",
+            "duration": 3000,
+            "createdAt": 1796000000,
+        },
+        "caption_captionasset.list": {
+            "objects": [
+                {
+                    "id": "1_auto0000",
+                    "label": "English auto-generated",
+                    "languageCode": "en",
+                    "accuracy": 95,
+                    "isDefault": True,
+                    "status": 2,
+                    "updatedAt": 1,
+                },
+                {
+                    "id": "1_human000",
+                    "label": "English human-professional",
+                    "languageCode": "en",
+                    "accuracy": 99,
+                    "status": 2,
+                    "updatedAt": 2,
+                },
+                {"id": "1_pending0", "label": "Spanish", "status": 1},
+            ]
+        },
+        "caption_captionasset.serveAsJson": {
+            "objects": [
+                {
+                    "startTime": 1500,
+                    "endTime": 3000,
+                    "content": [{"text": "Skip\nlists"}],
+                },
+                {"startTime": 754000, "endTime": 760000, "content": [{"text": "  "}]},
+            ]
+        },
+        **overrides,
+    }
+
+
+class VideoTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.data = Path(temporary.name)
+
+    def captions(self, opener: KalturaOpener, now: dt.datetime = NOW) -> Any:
+        return canvas_kaltura.Captions(
+            self.data, canvas_kaltura.Client(opener=opener), now
+        )
+
+    def test_video_references_in_links_and_embeds(self) -> None:
+        markup = (
+            '<a href="https://mediaspace.wisc.edu/media/Lecture-2+14.4/1_rm5ihrkz/41">'
+            "Wednesday, Dec 09</a>"
+            '<iframe title="gdb example (10:43)" src="https://canvas.example.edu/courses/1/'
+            "external_tools/retrieve?display=borderless&amp;url=https%3A%2F%2F"
+            "1660902-6.kaf.kaltura.com%2Fbrowseandembed%2Findex%2Fmedia%2Fentryid%2F"
+            '1_2sf3wvrz%2FshowDescription%2Ffalse"></iframe>'
+            '<iframe title="W15.1" src="/courses/1/external_tools/retrieve?display=in_rce'
+            '&amp;resource_link_lookup_uuid=46830705-3b40-4001-a36e-eb04e238cb00"></iframe>'
+            '<a href="/courses/1/external_tools/retrieve?resource_link_lookup_uuid='
+            '46830705-3b40-4001-a36e-eb04e238cb01">a tool link, not an embed</a>'
+            '<a href="https://youtu.be/dQw4w9WgXcQ">demo</a>'
+            '<a href="https://mediaspace.wisc.edu/channel/cs400/123">a channel</a>'
+            '<p style="display:none"><a href="https://mediaspace.wisc.edu/media/t/1_hidden00">x</a></p>'
+            '<a href="https://mediaspace.wisc.edu/media/t/1_rm5ihrkz">same video</a>'
+        )
+        videos = canvas_data.html_videos(markup)
+        self.assertEqual(
+            [(v["video_id"], v.get("partner"), v.get("label")) for v in videos],
+            [
+                ("1_2sf3wvrz", "1660902", "gdb example (10:43)"),
+                (
+                    "lti-46830705-3b40-4001-a36e-eb04e238cb00",
+                    None,
+                    "W15.1",
+                ),
+                ("1_rm5ihrkz", None, "Wednesday, Dec 09"),
+                ("youtube-dQw4w9WgXcQ", None, "demo"),
+            ],
+        )
+
+    def test_captions_prefer_professional_and_are_reused(self) -> None:
+        opener = KalturaOpener(kaltura_results())
+        video = {"entry_id": "1_abcdefgh", "partner": "1660902"}
+        record = self.captions(opener).ensure(video)
+        self.assertEqual(record["caption"]["label"], "English human-professional")
+        self.assertEqual(record["cues"], [[1500, 3000, "Skip lists"]])
+        self.assertEqual(record["name"], "Lecture 9 (Monday)")
+        serve = [p for c, p in opener.calls if c.endswith("serveAsJson")]
+        self.assertEqual(serve[0]["captionAssetId"], "1_human000")
+        self.assertTrue(all(p.get("ks") == "anon" for c, p in opener.calls[1:]))
+        # Within a day nothing is asked again.
+        opener.calls.clear()
+        self.captions(opener, NOW + dt.timedelta(hours=3)).ensure(video)
+        self.assertEqual(opener.calls, [])
+        # A day later the list is checked; an unchanged caption is not refetched.
+        self.captions(opener, NOW + dt.timedelta(days=1)).ensure(video)
+        self.assertNotIn(
+            "caption_captionasset.serveAsJson", [c for c, _ in opener.calls]
+        )
+
+    def test_caption_errors_settle_or_retry(self) -> None:
+        missing = canvas_kaltura.KalturaError("ENTRY_ID_NOT_FOUND", "gone")
+        opener = KalturaOpener(
+            kaltura_results(
+                **{
+                    "baseentry.get": {
+                        "objectType": "KalturaAPIException",
+                        "code": "ENTRY_ID_NOT_FOUND",
+                        "message": "gone",
+                    }
+                }
+            )
+        )
+        video = {"entry_id": "1_abcdefgh", "partner": "1660902"}
+        record = self.captions(opener).ensure(video)
+        self.assertEqual(record["error_code"], missing.code)
+        self.assertFalse(self.captions(opener).due(record))  # settled for a day
+        # A network failure with nothing cached is retried next sync.
+        down = KalturaOpener(
+            kaltura_results(
+                **{"session.startWidgetSession": urllib.error.URLError("down")}
+            )
+        )
+        other = {"entry_id": "1_zzzzzzzz", "partner": "1660902"}
+        self.assertTrue(self.captions(down).due(self.captions(down).ensure(other)))
+        # No partner: nothing is asked.
+        self.assertIsNone(self.captions(down).ensure({"entry_id": "1_abcdefgh"}))
+
+    def test_transcript_ranges_and_continuation(self) -> None:
+        cues = [[i * 10_000, i * 10_000 + 9_000, f"line {i}"] for i in range(400)]
+        (self.data / "videos").mkdir()
+        (self.data / "videos" / "1_abcdefgh.json").write_text(
+            json.dumps({"caption": {"label": "English"}, "cues": cues})
+        )
+        video = {
+            "video_id": "1_abcdefgh",
+            "provider": "kaltura",
+            "entry_id": "1_abcdefgh",
+            "name": "Lecture 9",
+            "duration": 4000,
+        }
+        course = {"course_code": "CS 400", "videos": [video]}
+        loader = canvas_data.caption_loader(self.data)
+        found = canvas_data.find_video(course, "lecture 9")
+        window = canvas_data.video_transcript(course, found, loader, "1:00", "90")
+        self.assertEqual(
+            window["text"].splitlines(),
+            ["[1:00] line 6", "[1:10] line 7", "[1:20] line 8", "[1:30] line 9"],
+        )
+        self.assertEqual(window["duration"], "1:06:40")
+        self.assertEqual(window["captioned"], "0:00-1:06:39")
+        original = canvas_data.MAX_TRANSCRIPT_CHARS
+        canvas_data.MAX_TRANSCRIPT_CHARS = 100
+        self.addCleanup(setattr, canvas_data, "MAX_TRANSCRIPT_CHARS", original)
+        first = canvas_data.video_transcript(course, found, loader)
+        self.assertEqual(first["continue_from"], "1:10")
+        self.assertTrue(
+            canvas_data.video_transcript(course, found, loader, first["continue_from"])[
+                "text"
+            ].startswith("[1:10] line 7")
+        )
+        with self.assertRaisesRegex(canvas_data.CanvasLookupError, "not a time"):
+            canvas_data.video_transcript(course, found, loader, "soon")
+        lti = {"video_id": "lti-x", "provider": "lti", "label": "W15.1"}
+        with self.assertRaisesRegex(canvas_data.CanvasLookupError, "LTI"):
+            canvas_data.video_transcript(course, lti, loader)
+
+    def test_search_finds_caption_passages(self) -> None:
+        (self.data / "videos").mkdir()
+        (self.data / "videos" / "1_abcdefgh.json").write_text(
+            json.dumps(
+                {
+                    "cues": [
+                        [0, 5000, "welcome back"],
+                        [754_000, 758_000, "a skip list has express lanes"],
+                    ]
+                }
+            )
+        )
+        course = {
+            **COURSE,
+            "videos": [
+                {
+                    "video_id": "1_abcdefgh",
+                    "provider": "kaltura",
+                    "entry_id": "1_abcdefgh",
+                    "name": "Lecture 13.3",
+                    "url": "https://mediaspace.example.edu/media/t/1_abcdefgh",
+                }
+            ],
+        }
+        hits = canvas_data.search_materials(
+            {"courses": [course]},
+            "skip list",
+            resource_types=["video"],
+            captions=canvas_data.caption_loader(self.data),
+        )
+        [hit] = hits
+        self.assertEqual(
+            (hit["kind"], hit["video_id"], hit["start"], hit["types"]),
+            ("video", "1_abcdefgh", "0:00", ["video"]),
+        )
+
+    def test_sync_lists_videos_with_captions(self) -> None:
+        sync = SyncTests()
+        config = canvas_sync.Config()
+        config.data = self.data
+        config.deps = ROOT / "vendor"
+        config.kaltura_partner = "1660902"
+        routes = SyncTests.routes(sync)
+        routes["/api/v1/courses/101/pages"] = 404
+        routes["/api/v1/courses/101/front_page"] = {
+            "url": "schedule",
+            "title": "Schedule",
+            "body": '<a href="/courses/101/pages/lecture-notes">Notes</a>',
+        }
+        routes["/api/v1/courses/101/pages/lecture-notes"] = {
+            "url": "lecture-notes",
+            "title": "Lecture notes and recordings",
+            "body": '<a href="https://mediaspace.wisc.edu/media/L9/1_abcdefgh">Mon</a>',
+        }
+        api, opener = client(routes)
+        kaltura = KalturaOpener(kaltura_results())
+        captions = canvas_kaltura.Captions(
+            self.data, canvas_kaltura.Client(opener=kaltura), NOW
+        )
+        course = canvas_sync.Syncer(api, config, NOW, captions).run(None)["courses"][0]
+        [video] = course["videos"]
+        self.assertEqual(
+            (video["partner"], video["name"], video["captions"]["cues"]),
+            ("1660902", "Lecture 9 (Monday)", 1),
+        )
+        self.assertEqual(
+            video["found_in"],
+            [{"title": "page Lecture notes and recordings", "page": "lecture-notes"}],
+        )
+        # The Canvas token stays on the Canvas host; Kaltura gets no token.
+        self.assertTrue(
+            all(
+                urllib.parse.urlsplit(r.full_url).hostname == "canvas.example.edu"
+                for r in opener.requests
+            )
+        )
+        server = canvas_mcp.Server(self.data, clock=lambda: NOW)
+        (self.data / "snapshot.json").write_text(
+            json.dumps({"schema": 1, "courses": [course]})
+        )
+        [page] = server._call(
+            "get_page", {"course": "101", "page": "Lecture notes and recordings"}
+        )
+        self.assertEqual(
+            page["_structured"]["result"]["videos"][0]["transcript"]["cues"], 1
+        )
+        status = server.course_coverage(course)
+        self.assertEqual(
+            (status["pages"], status["videos"], status["videos_with_transcripts"]),
+            (1, 1, 1),
+        )
 
 
 if __name__ == "__main__":

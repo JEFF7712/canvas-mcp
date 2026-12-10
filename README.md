@@ -22,7 +22,8 @@ canvas-mcp --demo            # stdio MCP server on a synthetic snapshot
   modules, pages, front pages, announcements, discussions, classic quizzes,
   course staff, calendar events, Canvas's To Do list and activity stream,
   inbox conversations, missing work and course files. Hidden Files/Pages tabs are worked around by following module items
-  and links in the syllabus, pages and assignments. Every request is a `GET`;
+  and links in the front page, syllabus, pages, assignments and announcements,
+  page to page. Every request is a `GET`;
   the token is sent only to your Canvas host and never to file-download
   redirects. Discussions and conversations are fetched so that nothing is
   marked read, and are refetched only when they have something new.
@@ -35,6 +36,9 @@ canvas-mcp --demo            # stdio MCP server on a synthetic snapshot
 - **Extracts and indexes documents**: text from PDFs (via `pypdf`) and text
   files, searchable by keyword and by meaning (hybrid search with a small
   static embedding model, no GPU or model server).
+- **Reads lecture recordings**: videos that pages link or embed (Kaltura
+  MediaSpace, Kaltura players, YouTube) are listed per course, and Kaltura
+  captions are fetched, searched with timestamps and readable by time range.
 - **Renders pages a model has to see**: handwritten notes, scans, diagrams
   and equations lose their meaning in extracted text (a tablet export of a
   probability lecture came back as `Lacture 34 ... σa CLT`). `read_course_file`
@@ -63,7 +67,8 @@ canvas-mcp --demo            # stdio MCP server on a synthetic snapshot
 | `get_exam_schedule`, `get_calendar` | Exams (from the calendar, assignments and syllabus text) and one timeline |
 | `get_course_overview` | One call to start studying: lectures in order, exams and homework paired with their solutions, syllabus, upcoming exams, coverage |
 | `list_course_files`, `read_course_file`, `read_course_files` | Files with inferred types, read as page text, rendered page images, or the document itself; several at once with a shared image budget |
-| `search_course_materials` | Hybrid keyword + semantic search with page citations, filterable by resource type and folder |
+| `read_video_transcript` | A lecture recording's captions with timestamps, whole or for a time range |
+| `search_course_materials` | Hybrid keyword + semantic search with page and timestamp citations, filterable by resource type and folder |
 | `list_discussions`, `get_discussion` | Discussion topics and full reply threads |
 | `get_inbox`, `get_conversation` | Inbox conversations and messages (never marked read) |
 | `list_quizzes` | Classic quizzes with time limits, attempts used and remaining |
@@ -130,6 +135,32 @@ Each page in the result says what was `sent` and why. A call returns at most
 at 2000 px); `truncated_after_page` says where to continue. Whether a remote
 client shows the images to its model depends on the client's support for MCP
 image content.
+
+### Lecture videos
+
+The worker collects the videos that course text links or embeds: MediaSpace
+links (`/media/<title>/<entry id>`), Kaltura player and KAF iframes, and
+YouTube. Each is listed once per course with where it was found, in
+`get_course_overview` (`videos`, oldest recording first) and `get_page`.
+
+Kaltura captions come from Kaltura's API under an anonymous widget session,
+the way its embedded player loads them: no Canvas token, login or browser.
+The best English track is kept (professional over machine captions), stored
+in `videos/<entry id>.json`, and checked again daily, since professional
+captions often replace machine ones days after a lecture. Search splits each
+transcript into passages of about 150 words; a hit of kind `video` cites
+`video_id`, `start` and `end` for `read_video_transcript`. Captions hold the
+spoken words only: code, diagrams and board work on screen are not in them.
+
+Not covered:
+
+- Recordings embedded through Canvas's editor as an LTI launch
+  (`external_tools/retrieve?resource_link_lookup_uuid=...`) name no video
+  that Canvas reveals to a student token, so they are listed with their
+  titles and `transcript: null`.
+- YouTube captions are not fetched.
+- MediaSpace links name no Kaltura partner; `CANVAS_KALTURA_PARTNER` supplies
+  it (UW–Madison's by default). Player and KAF URLs carry their own.
 
 ### Vision transcription (optional)
 
@@ -222,6 +253,7 @@ issuer identification, so ChatGPT uses the per-connection one.
 | `CANVAS_NTFY_URL`, `CANVAS_NTFY_TOKEN_FILE` | unset, `/ntfy/token` | ntfy topic URL and token; notifications are off without a URL |
 | `CANVAS_MCP_SCOPES` | all | Comma-separated tool groups to expose: `courses`, `coursework`, `grades`, `files`, `search`, `communication`, `inbox` (`canvas_status` is always on) |
 | `CANVAS_MCP_FENCE` | `1` | `0` disables untrusted-content markers |
+| `CANVAS_KALTURA_PARTNER` | `1660902` | Kaltura partner id for MediaSpace links (UW–Madison's); empty skips captions for links that do not name one |
 | `CANVAS_VISION_URL` | unset | OpenAI-compatible base URL (e.g. `http://vision:8080/v1`); vision transcription is off without it |
 | `CANVAS_VISION_MODEL` | `qwen3-vl-4b` | Model name sent to the endpoint, and part of the cache key |
 | `CANVAS_VISION_TOKEN_FILE` | unset | File holding a bearer token for a hosted endpoint |
@@ -241,6 +273,9 @@ file is re-read every cycle, so rotating it needs no restart.
 
 ## Supply chain
 
+- Network access is Canvas (with the token), the file store its downloads
+  redirect to (without it), PyPI and Hugging Face once for pinned files, and
+  Kaltura's API host `cdnapisec.kaltura.com` for captions (anonymous).
 - Runtime dependencies are the Python standard library plus two wheels
   pinned by SHA-256 in `vendor/manifest.json`:
   - `pypdf` (pure Python, text extraction) is vendored in `vendor/` and
@@ -263,8 +298,8 @@ file is re-read every cycle, so rotating it needs no restart.
 python -m unittest discover -s tests -v
 ```
 
-The tests are offline: Canvas, ntfy, Cloudflare Access and the embedding
-model are all faked. A tiny generated model checks the tokenizer and index,
+The tests are offline: Canvas, Kaltura, ntfy, Cloudflare Access and the
+embedding model are all faked. A tiny generated model checks the tokenizer and index,
 and a throwaway RSA key checks JWT verification.
 
 ## Credits
