@@ -461,6 +461,71 @@ class SyncTests(unittest.TestCase):
         )
         self.assertEqual(course["errors"]["module items"], "1 not accessible")
 
+    def test_pages_are_followed_from_links_when_tabs_and_modules_hide_them(
+        self,
+    ) -> None:
+        routes = self.routes()
+        routes["/api/v1/courses/101/pages"] = 404
+        routes["/api/v1/courses/101/front_page"] = {
+            "url": "schedule",
+            "title": "Schedule",
+            "body": '<a href="/courses/101/pages/lecture-notes">Notes</a>'
+            '<a href="/courses/101/pages/schedule">this page</a>',
+        }
+        routes["/api/v1/courses/101/pages/lecture-notes"] = {
+            "url": "lecture-notes",
+            "title": "Lecture notes",
+            "body": '<a href="/courses/101/files/31?verifier=x&amp;wrap=1">slides</a>'
+            '<a href="/courses/101/pages/exams">Exams</a>'
+            '<a href="/courses/202/pages/elsewhere">another course</a>'
+            '<a href="/courses/101/pages/hidden">Hidden</a>'
+            '<a href="/courses/101/pages/locked">Locked</a>',
+        }
+        routes["/api/v1/courses/101/pages/exams"] = {
+            "url": "exams",
+            "title": "Exams",
+            "body": '<a href="/courses/101/pages/lecture-notes">back</a>',
+        }
+        routes["/api/v1/courses/101/pages/hidden"] = 403
+        routes["/api/v1/courses/101/pages/locked"] = {
+            "url": "locked",
+            "locked_for_user": True,
+        }
+        routes["/api/v1/courses/101/files/31"] = {
+            "id": 31,
+            "display_name": "L9.pdf",
+            "content-type": "application/pdf",
+            "size": 4,
+            "url": "https://canvas.example.edu/files/31/download",
+        }
+        routes["/files/31/download"] = Response(b"%PDF")
+        api, opener = client(routes)
+        course = canvas_sync.Syncer(api, self.config, NOW).run(None)["courses"][0]
+        self.assertEqual(
+            [(p["url"], p["source"]) for p in course["pages"]],
+            [("lecture-notes", "linked"), ("exams", "linked")],
+        )
+        self.assertEqual(course["errors"]["linked pages"], "2 not accessible")
+        [slides] = course["files"]
+        self.assertEqual(slides["folder"], "linked from page Lecture notes")
+        fetched = [urllib.parse.urlsplit(r.full_url).path for r in opener.requests]
+        self.assertNotIn("/api/v1/courses/101/pages/schedule", fetched)
+        self.assertNotIn("/api/v1/courses/202/pages/elsewhere", fetched)
+        self.assertEqual(canvas_data.find_page(course, "schedule")["title"], "Schedule")
+
+    def test_page_links_name_this_course_only(self) -> None:
+        markup = (
+            '<a href="https://canvas.example.edu/courses/528761/pages/Lecture-Notes#w14">'
+            '</a><a href="/courses/528761/pages/exams?module_item_id=3"></a>'
+            '<a href="/courses/499402/pages/elsewhere"></a>'
+            '<a href="/courses/528761/wiki/old%20page"></a>'
+            '<a href="/courses/528761/pages/exams"></a>'
+        )
+        self.assertEqual(
+            canvas_data.linked_page_slugs(markup, 528761),
+            ["lecture-notes", "exams", "old page"],
+        )
+
     def test_unchanged_pages_are_not_refetched(self) -> None:
         routes = self.routes()
         del routes["/api/v1/courses/101/pages/entropy"]

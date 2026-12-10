@@ -228,6 +228,48 @@ def linked_file_ids(markup: str | None) -> list[int]:
     return [int(m) for m in FILE_LINK.findall(markup or "")]
 
 
+PAGE_LINK = re.compile(r"/courses/(\d+)/(?:pages|wiki)/([^/?#\"'\s<>]+)")
+
+
+def linked_page_slugs(markup: str | None, course_id: int) -> list[str]:
+    """Slugs of this course's pages that the markup links to, in order."""
+    out: list[str] = []
+    for course, slug in PAGE_LINK.findall(html.unescape(markup or "")):
+        slug = urllib.parse.unquote(slug).strip().lower()
+        if int(course) == course_id and slug and slug not in out:
+            out.append(slug)
+    return out
+
+
+def course_markup(course: dict[str, Any]) -> list[tuple[str, str | None, str | None]]:
+    """(label, HTML, page slug) for every Canvas-authored text in a course."""
+    front = course.get("front_page") or {}
+    sources: list[tuple[str, str | None, str | None]] = [
+        ("front page", front.get("body"), front.get("url")),
+        ("syllabus", course.get("syllabus_html"), None),
+    ]
+    sources += [
+        (f"page {p.get('title')}", p.get("body"), p.get("url"))
+        for p in course.get("pages", [])
+    ]
+    sources += [
+        (f"assignment {a.get('name')}", a.get("description"), None)
+        for g in course.get("assignment_groups", [])
+        for a in g.get("assignments", [])
+    ]
+    sources += [
+        (f"announcement {a.get('title')}", a.get("message"), None)
+        for a in course.get("announcements", [])
+    ]
+    for module in course.get("modules", []):
+        for item in module.get("items", []):
+            if item.get("external_url"):
+                markup = f'<a href="{html.escape(item["external_url"])}">'
+                markup += f"{html.escape(item.get('title') or '')}</a>"
+                sources.append((f"module {module.get('name')}", markup, None))
+    return sources
+
+
 def parse_time(value: str | None) -> dt.datetime | None:
     if not value:
         return None
@@ -1895,7 +1937,8 @@ def find_file(
 
 def find_page(course: dict[str, Any], page: str) -> dict[str, Any]:
     wanted = page.strip().lower()
-    for item in course.get("pages", []):
+    front = course.get("front_page")
+    for item in course.get("pages", []) + ([front] if front else []):
         if wanted in {item.get("url", "").lower(), (item.get("title") or "").lower()}:
             return item
     titles = [p.get("title") for p in course.get("pages", [])]

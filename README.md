@@ -22,7 +22,8 @@ canvas-mcp --demo            # stdio MCP server on a synthetic snapshot
   modules, pages, front pages, announcements, discussions, classic quizzes,
   course staff, calendar events, Canvas's To Do list and activity stream,
   inbox conversations, missing work and course files. Hidden Files/Pages tabs are worked around by following module items
-  and links in the syllabus, pages and assignments. Every request is a `GET`;
+  and links in the front page, syllabus, pages, assignments and announcements,
+  page to page. Every request is a `GET`;
   the token is sent only to your Canvas host and never to file-download
   redirects. Discussions and conversations are fetched so that nothing is
   marked read, and are refetched only when they have something new.

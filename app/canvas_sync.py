@@ -21,17 +21,19 @@ import sys
 import threading
 import time
 import traceback
+import urllib.parse
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import canvas_data as data
 import canvas_notify
 import canvas_pdf
 import canvas_semantic as semantic_index
 import canvas_vision
 from canvas_client import CanvasAuthError, CanvasClient, CanvasHTTPError
-from canvas_data import SCHEMA, html_to_text, linked_file_ids
+from canvas_data import SCHEMA, html_to_text, linked_file_ids, linked_page_slugs
 
 ASSIGNMENT_KEYS = (
     "id",
@@ -64,6 +66,8 @@ SAFE_NAME = re.compile(r"[^A-Za-z0-9._ -]+")
 # Files reached through a module item or a link rather than the Files tab.
 LINKED = {"module", "linked"}
 MAX_TEXT_PAGES = 400
+# Pages reached only through links, fetched per course per sync.
+MAX_LINKED_PAGES = 200
 MAX_PAGE_CHARS = 20_000
 
 
@@ -400,7 +404,17 @@ class Syncer:
             {
                 **pick(m, ("id", "name", "position", "unlock_at")),
                 "items": [
-                    pick(i, ("title", "type", "page_url", "content_id", "html_url"))
+                    pick(
+                        i,
+                        (
+                            "title",
+                            "type",
+                            "page_url",
+                            "content_id",
+                            "html_url",
+                            "external_url",
+                        ),
+                    )
                     for i in m.get("items") or []
                 ],
             }
@@ -428,8 +442,15 @@ class Syncer:
             }
             for a in announcements or []
         ]
+        front = _section(
+            course, "front page", lambda: self.client.get(f"{base}/front_page")
+        )
+        course["front_page"] = (
+            pick(front, ("url", "title", "updated_at", "body")) if front else None
+        )
         course["files"] = self.files(course, base, (old or {}).get("files", []))
         self.module_items(course, base, old or {})
+        self.linked_pages(course, base, old or {})
         self.linked_files(course, base, old or {})
         for entry in course["files"]:
             self.ensure_text(entry)
@@ -466,12 +487,6 @@ class Syncer:
             }
             for person in staff or []
         ]
-        front = _section(
-            course, "front page", lambda: self.client.get(f"{base}/front_page")
-        )
-        course["front_page"] = (
-            pick(front, ("url", "title", "updated_at", "body")) if front else None
-        )
         return course
 
     def calendar(self, course: dict[str, Any], course_id: int) -> list[dict[str, Any]]:
@@ -774,20 +789,73 @@ class Syncer:
                 f"{refused} not accessible"
             )
 
+    def linked_pages(
+        self, course: dict[str, Any], base: str, old: dict[str, Any]
+    ) -> None:
+        """Fetch pages that other course text links to, following links in
+        the pages found, when no listing or module includes them.
+
+        With the Pages tab hidden and no modules, a course's home page
+        linking "Lecture notes and recordings" is the only way in.
+        """
+        known = {p["url"].lower() for p in course["pages"]}
+        front = (course.get("front_page") or {}).get("url")
+        if front:
+            known.add(front.lower())  # served by get_front_page
+        previous = {
+            p["url"].lower(): p
+            for p in old.get("pages", [])
+            if p.get("source") == "linked"
+        }
+        queue = [
+            slug
+            for _, markup, _ in data.course_markup(course)
+            for slug in linked_page_slugs(markup, course["id"])
+        ]
+        refused = fetched = 0
+        while queue and fetched < MAX_LINKED_PAGES:
+            slug = queue.pop(0)
+            if slug in known:
+                continue
+            known.add(slug)
+            fetched += 1
+            try:
+                page = self.client.get(
+                    f"{base}/pages/{urllib.parse.quote(slug, safe='')}"
+                )
+            except CanvasHTTPError as error:
+                refused += 1
+                if error.status >= 500 and slug in previous:
+                    course["pages"].append(previous[slug])
+                continue
+            if page.get("locked_for_user") or page.get("body") is None:
+                refused += 1
+                continue
+            entry = {
+                **pick(page, ("url", "title", "updated_at", "body")),
+                "source": "linked",
+            }
+            known.add((entry.get("url") or slug).lower())
+            entry.setdefault("url", slug)
+            course["pages"].append(entry)
+            queue += linked_page_slugs(entry["body"], course["id"])
+        problems = []
+        if refused:
+            problems.append(f"{refused} not accessible")
+        if queue:
+            problems.append(f"stopped after {MAX_LINKED_PAGES}")
+        if problems:
+            course.setdefault("errors", {})["linked pages"] = "; ".join(problems)
+
     def linked_files(
         self, course: dict[str, Any], base: str, old: dict[str, Any]
     ) -> None:
-        """Fetch Canvas files the syllabus, pages or assignments link to.
+        """Fetch Canvas files that course text (syllabus, front page, pages,
+        assignments, announcements) links to.
 
         A syllabus is often a one-line link to a PDF in a hidden Files tab.
         """
-        sources = [("syllabus", course.get("syllabus_html"))]
-        sources += [(f"page {p.get('title')}", p.get("body")) for p in course["pages"]]
-        sources += [
-            (f"assignment {a.get('name')}", a.get("description"))
-            for g in course["assignment_groups"]
-            for a in g["assignments"]
-        ]
+        sources = [(label, markup) for label, markup, _ in data.course_markup(course)]
         file_ids = {f["id"] for f in course["files"]}
         old_files = {f["id"]: f for f in old.get("files", [])}
         refused = 0
