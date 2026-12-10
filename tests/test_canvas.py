@@ -27,6 +27,7 @@ canvas_client: Any = importlib.import_module("canvas_client")
 canvas_data: Any = importlib.import_module("canvas_data")
 canvas_demo: Any = importlib.import_module("canvas_demo")
 canvas_mcp: Any = importlib.import_module("canvas_mcp")
+canvas_study: Any = importlib.import_module("canvas_study")
 canvas_sync: Any = importlib.import_module("canvas_sync")
 canvas_notify: Any = importlib.import_module("canvas_notify")
 canvas_pdf: Any = importlib.import_module("canvas_pdf")
@@ -2516,6 +2517,88 @@ class ScheduleTests(unittest.TestCase):
         )
 
 
+class StudyGuideTests(unittest.TestCase):
+    def test_cites_scope_recording_and_practice_without_solutions(self) -> None:
+        course = {
+            **COURSE,
+            "assignment_groups": [],
+            "pages": [
+                {
+                    "url": "exam-guide",
+                    "title": "Exams",
+                    "body": (
+                        "<h2>Final Exam - December 14, 2026</h2>"
+                        "<p>Final exam covers binary search trees.</p>"
+                        "<p>Midterm topics: unrelated material</p>"
+                    ),
+                }
+            ],
+            "files": [
+                {"id": 104, "display_name": "Lecture 7.pdf"},
+                {"id": 105, "display_name": "Final Exam F25.pdf"},
+                {"id": 106, "display_name": "Final Exam F25 solutions.pdf"},
+            ],
+            "videos": [
+                {
+                    "video_id": "youtube-abcdefghijk",
+                    "provider": "youtube",
+                    "name": "Lecture 7",
+                    "url": "https://youtu.be/abcdefghijk",
+                }
+            ],
+        }
+        now = dt.datetime(2026, 12, 8, 12, tzinfo=dt.UTC)
+        guide = canvas_study.exam_study_guide(
+            {"courses": [course]},
+            course,
+            now,
+            exam="2026-12-14",
+            file_text=lambda _: ["Binary search trees and their rotations."],
+            captions=lambda _: {"cues": [[10000, 13000, "Binary search trees."]]},
+        )
+        self.assertEqual(guide["instructor_scope"]["status"], "stated")
+        [scope] = guide["instructor_scope"]["statements"]
+        self.assertEqual(scope["source"]["page"], "exam-guide")
+        [topic] = guide["topics"]
+        self.assertEqual(topic["basis"], "instructor scope")
+        self.assertIn(
+            {"file_id": 104, "page_number": 1},
+            [
+                {k: h[k] for k in ("file_id", "page_number") if k in h}
+                for h in topic["review"]
+            ],
+        )
+        [recording] = [h for h in topic["review"] if h.get("video_id")]
+        self.assertEqual(recording["start"], "0:10")
+        self.assertEqual([h["file_id"] for h in topic["practice"]], [105])
+        self.assertEqual([h["file_id"] for h in guide["historical_practice"]], [105])
+
+    def test_without_stated_scope_keeps_user_topic_separate(self) -> None:
+        course = {
+            **COURSE,
+            "assignment_groups": [],
+            "pages": [
+                {
+                    "url": "exams",
+                    "title": "Exams",
+                    "body": (
+                        "<p>Section 010 Final Exam - December 10, 2026</p>"
+                        "<p>Section 001 Final Exam - December 14, 2026</p>"
+                    ),
+                }
+            ],
+        }
+        now = dt.datetime(2026, 12, 8, 12, tzinfo=dt.UTC)
+        guide = canvas_study.exam_study_guide(
+            {"courses": [course]}, course, now, topics=["binary search trees"]
+        )
+        self.assertEqual(guide["exam"]["date"], "2026-12-14")
+        self.assertEqual(
+            guide["instructor_scope"], {"status": "unknown", "statements": []}
+        )
+        self.assertEqual(guide["topics"][0]["basis"], "requested")
+
+
 class NotifyTests(unittest.TestCase):
     MORNING = dt.datetime(2026, 11, 30, 15, 0, tzinfo=dt.UTC)  # 9 AM Central
 
@@ -3211,6 +3294,14 @@ class DemoTests(unittest.TestCase):
         self.assertEqual(set(calls), {t["name"] for t in canvas_mcp.TOOLS})
         for name, arguments in calls.items():
             self.call(name, **arguments)
+
+    def test_exam_prep_overview_uses_fenced_scope_and_cites_the_syllabus(self) -> None:
+        guide = self.call("get_course_overview", course="DEMO 101", detail="exam_prep")
+        self.assertEqual(guide["instructor_scope"]["status"], "stated")
+        [scope] = guide["instructor_scope"]["statements"]
+        self.assertEqual(scope["source"]["file_id"], 501)
+        self.assertIn("[[canvas-content", scope["text"])
+        self.assertIn("gear ratios and torque", scope["text"])
 
     def test_demo_shows_the_interesting_cases(self) -> None:
         [exam] = self.call("get_exam_schedule")["exams"]
