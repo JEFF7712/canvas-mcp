@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 import canvas_data as data
+import canvas_kaltura
 import canvas_notify
 import canvas_pdf
 import canvas_semantic as semantic_index
@@ -111,6 +112,9 @@ class Config:
         self.ntfy_url = env("CANVAS_NTFY_URL", "")
         self.ntfy_token = Path(env("CANVAS_NTFY_TOKEN_FILE", "/ntfy/token"))
         self.model = Path(env("CANVAS_MODEL", "/data/models/potion-base-8M"))
+        # Kaltura partner for MediaSpace links, which do not name one
+        # (UW-Madison's); empty skips captions for those links.
+        self.kaltura_partner = env("CANVAS_KALTURA_PARTNER", "1660902")
         # Local (emptyDir) so the serve loop and a manual `once` share it.
         self.lock = Path(env("CANVAS_LOCK", "/tmp/canvas-sync.lock"))
 
@@ -195,10 +199,17 @@ def _score(raw: dict[str, Any]) -> dict[str, Any] | None:
 
 
 class Syncer:
-    def __init__(self, client: CanvasClient, config: Config, now: dt.datetime) -> None:
+    def __init__(
+        self,
+        client: CanvasClient,
+        config: Config,
+        now: dt.datetime,
+        captions: canvas_kaltura.Captions | None = None,
+    ) -> None:
         self.client = client
         self.config = config
         self.now = now
+        self.captions = captions
         self.file_bytes = 0
         self.downloads = 0
         self.extracted = 0
@@ -452,6 +463,7 @@ class Syncer:
         self.module_items(course, base, old or {})
         self.linked_pages(course, base, old or {})
         self.linked_files(course, base, old or {})
+        course["videos"] = self.videos(course)
         for entry in course["files"]:
             self.ensure_text(entry)
         course["calendar"] = self.calendar(course, course_id)
@@ -847,6 +859,37 @@ class Syncer:
         if problems:
             course.setdefault("errors", {})["linked pages"] = "; ".join(problems)
 
+    def videos(self, course: dict[str, Any]) -> list[dict[str, Any]]:
+        """Videos the course's text embeds or links, with caption status."""
+        found: dict[str, dict[str, Any]] = {}
+        for label, markup, slug in data.course_markup(course):
+            for video in data.html_videos(markup):
+                entry = found.setdefault(video["video_id"], {**video, "found_in": []})
+                if video.get("label") and not entry.get("label"):
+                    entry["label"] = video["label"]
+                place = {"title": label, **({"page": slug} if slug else {})}
+                if place not in entry["found_in"] and len(entry["found_in"]) < 5:
+                    entry["found_in"].append(place)
+        for video in found.values():
+            if video["provider"] == "kaltura" and not video.get("partner"):
+                video["partner"] = self.config.kaltura_partner or None
+            record = self.captions.ensure(video) if self.captions else None
+            if record is None:
+                continue
+            for key in ("name", "duration", "created_at"):
+                if record.get(key) is not None:
+                    video[key] = record[key]
+            if record.get("cues"):
+                video["captions"] = {
+                    "label": (record.get("caption") or {}).get("label"),
+                    "cues": len(record["cues"]),
+                }
+            elif record.get("error"):
+                video["captions_error"] = record["error"]
+            else:
+                video["captions_error"] = "no captions published"
+        return list(found.values())
+
     def linked_files(
         self, course: dict[str, Any], base: str, old: dict[str, Any]
     ) -> None:
@@ -1013,7 +1056,9 @@ def sync_once(config: Config, state: State, now: dt.datetime | None = None) -> b
     except (FileNotFoundError, ValueError):
         previous = None
     client = CanvasClient(config.base_url, token)
-    syncer = Syncer(client, config, now or dt.datetime.now(dt.UTC))
+    moment = now or dt.datetime.now(dt.UTC)
+    captions = canvas_kaltura.Captions(config.data, canvas_kaltura.Client(), moment)
+    syncer = Syncer(client, config, moment, captions)
     try:
         snapshot = syncer.run(previous)
     except CanvasAuthError:
@@ -1065,6 +1110,7 @@ def sync_once(config: Config, state: State, now: dt.datetime | None = None) -> b
     print(
         f"Synced {len(snapshot['courses'])} courses, {syncer.downloads} new files, "
         f"{syncer.extracted} texts extracted, "
+        f"{captions.fetched} captions fetched ({captions.client.requests} Kaltura requests), "
         f"{client.requests} requests in {finished - started:.0f} s",
         flush=True,
     )

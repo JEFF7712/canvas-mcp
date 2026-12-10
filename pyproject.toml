@@ -23,6 +23,7 @@ py-modules = [
     "canvas_client",
     "canvas_data",
     "canvas_demo",
+    "canvas_kaltura",
     "canvas_mcp",
     "canvas_notify",
     "canvas_pdf",
