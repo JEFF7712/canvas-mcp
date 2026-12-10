@@ -65,7 +65,7 @@ canvas-mcp --demo            # stdio MCP server on a synthetic snapshot
 | `get_assignment` | Instructions, rubric with your scores, feedback, submission status |
 | `get_feedback` | Recent instructor comments and rubric notes |
 | `get_exam_schedule`, `get_calendar` | Exams (from the calendar, assignments and syllabus text) and one timeline |
-| `get_course_overview` | One call to start studying: lectures in order, exams and homework paired with their solutions, syllabus, upcoming exams, coverage |
+| `get_course_overview` | Lectures, recordings, practice and solutions. Use `detail=compact` for grouped recent lectures, counts, and upcoming exams. |
 | `list_course_files`, `read_course_file`, `read_course_files` | Files with inferred types, read as page text, rendered page images, or the document itself; several at once with a shared image budget |
 | `read_video_transcript` | A lecture recording's captions with timestamps, whole or for a time range |
 | `search_course_materials` | Hybrid keyword + semantic search with page and timestamp citations, filterable by resource type and folder |
@@ -118,6 +118,16 @@ them like any linked file), and leave an `[image: alt; file_id N]` marker
 where they sit in the text, so `read_course_files` can fetch them as image
 content. Equation-editor images become their LaTeX, `\( ... \)`, inline.
 
+In hybrid mode, lexical ranking uses BM25-style term weighting and allows
+partial matches for longer queries. Keyword mode requires every term.
+Semantic mode falls back to labeled lexical results when the semantic
+index has no qualifying matches.
+
+Coverage separates discovered, cached, stale, and known-inaccessible
+files. A denied listing can leave the total number of files unknown.
+File reads and search hits flag older cached copies while the worker
+retries an update.
+
 ### Reading files
 
 `read_course_file(file_id, mode, first_page, last_page, dpi)`:
@@ -152,12 +162,17 @@ transcript into passages of about 150 words; a hit of kind `video` cites
 `video_id`, `start` and `end` for `read_video_transcript`. Captions hold the
 spoken words only: code, diagrams and board work on screen are not in them.
 
-Not covered:
+For Canvas LTI embeds, the worker uses Canvas's read-only metadata endpoint
+when permitted. If the metadata is denied or has no direct recording URL,
+the embed still appears with its status. You can supply authorized direct
+recording links in `CANVAS_LTI_VIDEO_MAP` (default
+`$CANVAS_DATA/lti-videos.json`). The JSON maps a course ID to an object
+whose keys are the embed's lookup UUIDs and whose values are supported HTTPS
+recording URLs. The UUID is the `resource_link_lookup_uuid` in the Canvas
+embed URL. The worker reads this file on every sync.
 
-- Recordings embedded through Canvas's editor as an LTI launch
-  (`external_tools/retrieve?resource_link_lookup_uuid=...`) name no video
-  that Canvas reveals to a student token, so they are listed with their
-  titles and `transcript: null`.
+Additional provider details:
+
 - MediaSpace links name no Kaltura partner; `CANVAS_KALTURA_PARTNER` supplies
   it (UW–Madison's by default). Player and KAF URLs carry their own.
 
@@ -197,11 +212,17 @@ Tools keep three things apart, so an agent does not present a guess as fact:
 - **Grade projections** separate graded, remaining and unknown work. They
   apply Canvas drop rules and accept syllabus policy that Canvas lacks
   (`group_weights`, `group_rules`, `future_work`), and report
-  `projection_complete` only when nothing is unknown.
+  `projection_complete` only when inputs are complete. The `bounds` field
+  explains which scores vary across the modeled minimum and maximum. If
+  an assignment fetch fails, coursework and grade responses identify the
+  affected course and when its assignments were last refreshed.
 - **Exam dates** read from syllabus text are marked `confidence: "syllabus
   text"` with their sources. The year comes from the text or the page title
   before the term, and stated weekdays are checked. `coverage` says what was
-  searched: no exams found does not mean no exams.
+  searched. Section-specific entries give `applicable_sections` and
+  `applies_to_student` using enrolled sections when available. Calendar
+  and reminders use section-specific dates only when applicability can be
+  established.
 
 ## Running it
 
@@ -252,6 +273,7 @@ issuer identification, so ChatGPT uses the per-connection one.
 | `CANVAS_NTFY_URL`, `CANVAS_NTFY_TOKEN_FILE` | unset, `/ntfy/token` | ntfy topic URL and token; notifications are off without a URL |
 | `CANVAS_MCP_SCOPES` | all | Comma-separated tool groups to expose: `courses`, `coursework`, `grades`, `files`, `search`, `communication`, `inbox` (`canvas_status` is always on) |
 | `CANVAS_MCP_FENCE` | `1` | `0` disables untrusted-content markers |
+| `CANVAS_LTI_VIDEO_MAP` | `$CANVAS_DATA/lti-videos.json` | Optional mapping from Canvas course IDs and LTI lookup UUIDs to authorized direct recording URLs |
 | `CANVAS_KALTURA_PARTNER` | `1660902` | Kaltura partner id for MediaSpace links (UW–Madison's); empty skips captions for links that do not name one |
 | `CANVAS_VISION_URL` | unset | OpenAI-compatible base URL (e.g. `http://vision:8080/v1`); vision transcription is off without it |
 | `CANVAS_VISION_MODEL` | `qwen3-vl-4b` | Model name sent to the endpoint, and part of the cache key |

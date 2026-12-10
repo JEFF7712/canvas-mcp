@@ -201,6 +201,7 @@ class SyncTests(unittest.TestCase):
         self.config = canvas_sync.Config()
         self.config.credentials = self.root / "credentials"
         self.config.data = self.root / "data"
+        self.config.lti_video_map = self.config.data / "lti-videos.json"
         self.config.deps = ROOT / "vendor"
 
     def routes(self) -> dict[str, Any]:
@@ -210,6 +211,7 @@ class SyncTests(unittest.TestCase):
                 "name": "Student",
                 "bio": "dropped",
             },
+            "/api/v1/users/7/enrollments": [],
             "/api/v1/courses": [
                 {
                     "id": 101,
@@ -385,6 +387,105 @@ class SyncTests(unittest.TestCase):
         snapshot = canvas_sync.Syncer(api, self.config, NOW).run(None)
         self.assertEqual(snapshot["errors"], {"inbox": "HTTP 403"})
         self.assertEqual(snapshot["inbox"], [])
+
+    def test_partial_assignment_sync_preserves_last_complete_section(self) -> None:
+        routes = self.routes()
+        api, _ = client(routes)
+        first = canvas_sync.Syncer(api, self.config, NOW).run(None)
+        routes["/api/v1/courses/101/assignment_groups"] = 503
+        api, _ = client(routes)
+        second = canvas_sync.Syncer(api, self.config, NOW + dt.timedelta(hours=1)).run(
+            first
+        )
+        [course] = second["courses"]
+        self.assertEqual(
+            course["assignment_groups"], first["courses"][0]["assignment_groups"]
+        )
+        projection = canvas_data.project_grade(course)
+        self.assertFalse(projection["projection_complete"])
+        self.assertEqual(
+            projection["assignment_coverage"],
+            {"synced_at": NOW.isoformat(), "error": "HTTP 503"},
+        )
+
+    def test_failed_file_update_keeps_old_revision_and_retries(self) -> None:
+        config = self.config
+        url = "https://canvas.example.edu/files/17/download"
+        raw = {
+            "id": 17,
+            "display_name": "notes.txt",
+            "content_type": "text/plain",
+            "updated_at": "2026-09-01",
+            "url": url,
+        }
+        api, _ = client({"/files/17/download": Response(b"old text")})
+        syncer = canvas_sync.Syncer(api, config, NOW)
+        downloaded = syncer.cached_file(101, raw, None)
+        old = {**raw, **downloaded}
+        syncer.ensure_text(old)
+
+        raw["updated_at"] = "2026-09-02"
+        api, _ = client({"/files/17/download": 503})
+        syncer = canvas_sync.Syncer(api, config, NOW)
+        stale = {**raw, **syncer.cached_file(101, raw, old)}
+        syncer.ensure_text(stale)
+        loader = canvas_data.file_text_loader(config.data)
+        self.assertTrue(stale["cache_stale"])
+        self.assertEqual(stale["cached_updated_at"], "2026-09-01")
+        self.assertEqual(loader(stale), ["old text"])
+
+        api, _ = client({"/files/17/download": Response(b"corrected text")})
+        syncer = canvas_sync.Syncer(api, config, NOW)
+        fresh = {**raw, **syncer.cached_file(101, raw, stale)}
+        self.assertIsNone(loader(fresh))
+        syncer.ensure_text(fresh)
+        self.assertFalse(fresh["cache_stale"])
+        self.assertNotEqual(fresh["local_path"], old["local_path"])
+        self.assertEqual(loader(fresh), ["corrected text"])
+
+    def test_enrollment_sections_override_course_code(self) -> None:
+        routes = self.routes()
+        routes["/api/v1/users/7/enrollments"] = [
+            {"course_id": 101, "course_section_id": 747}
+        ]
+        routes["/api/v1/courses/101/sections"] = [
+            {"id": 747, "name": "CHEM 343-002"},
+            {"id": 748, "name": "Section 010"},
+        ]
+        api, _ = client(routes)
+        [course] = canvas_sync.Syncer(api, self.config, NOW).run(None)["courses"]
+        self.assertEqual(course["student_section_codes"], ["002"])
+        self.assertTrue(course["sections_complete"])
+
+    def test_lti_metadata_denial_still_allows_explicit_mapping(self) -> None:
+        one = "a1234567-1111-1111-1111-111111111111"
+        two = "b1234567-1111-1111-1111-111111111111"
+        three = "c1234567-1111-1111-1111-111111111111"
+        course = {
+            "id": 101,
+            "pages": [
+                {
+                    "url": "recordings",
+                    "body": "".join(
+                        f'<iframe src="/courses/101/external_tools/retrieve?resource_link_lookup_uuid={uuid}"></iframe>'
+                        for uuid in (one, two, three)
+                    ),
+                }
+            ],
+        }
+        self.config.data.mkdir()
+        self.config.lti_video_map.write_text(
+            json.dumps({"101": {two: "https://youtu.be/abcdefghijk"}})
+        )
+        path = f"/api/v1/courses/101/lti_resource_links/lookup_uuid:{one}"
+        api, opener = client({path: 403})
+        videos = canvas_sync.Syncer(api, self.config, NOW).videos(course)
+        self.assertEqual(
+            [video["provider"] for video in videos], ["lti", "youtube", "lti"]
+        )
+        self.assertEqual(videos[1]["embed_ids"], [f"lti-{two}"])
+        self.assertIn("403", videos[0]["captions_error"])
+        self.assertEqual(len(opener.requests), 1)
 
     def test_installed_pypdf_is_used_without_a_vendor_manifest(self) -> None:
         self.fresh_modules()
@@ -892,6 +993,52 @@ class DataTests(unittest.TestCase):
         self.assertEqual(
             canvas_data.search_materials(self.snapshot, "gibbs midterm"), []
         )
+
+    def test_search_recovers_direct_exam_match_and_labels_keyword_fallback(
+        self,
+    ) -> None:
+        course = {**COURSE, "files": [{"id": 42, "display_name": "Final Exam.pdf"}]}
+        snapshot = {"courses": [course]}
+        params = {
+            "course": "101",
+            "file_text": lambda _: [
+                "Use the central limit theorem to estimate the probability."
+            ],
+        }
+        hits = canvas_data.search_materials(
+            snapshot, "central limit theorem normal approximation", **params
+        )
+        self.assertEqual(hits[0]["file_id"], 42)
+        hits = canvas_data.search_materials(
+            snapshot,
+            "central limit theorem",
+            semantic=lambda *_: [],
+            mode="semantic",
+            **params,
+        )
+        self.assertEqual((hits[0]["file_id"], hits[0]["match"]), (42, "keyword"))
+
+    def test_change_ids_distinguish_same_title_and_survive_renames(self) -> None:
+        course = {
+            **COURSE,
+            "files": [
+                {"id": i, "display_name": "notes.pdf", "updated_at": NOW.isoformat()}
+                for i in (21, 22)
+            ],
+        }
+        snapshot = {"courses": [course]}
+
+        def ids() -> dict[int, str]:
+            return {
+                row["file_id"]: row["id"]
+                for row in canvas_data.recent_changes(snapshot, NOW, 2)
+                if row["kind"] == "file updated"
+            }
+
+        before = ids()
+        self.assertNotEqual(before[21], before[22])
+        course["files"][0]["display_name"] = "renamed.pdf"
+        self.assertEqual(ids(), before)
 
     def test_html_to_text(self) -> None:
         self.assertEqual(
@@ -1739,6 +1886,27 @@ class ResourceTests(unittest.TestCase):
         image = {"display_name": "L6 Correction.png", "content_type": "image/png"}
         self.assertEqual(canvas_data.file_types(image), ["lecture", "image"])
 
+    def test_compact_overview_groups_lecture_variants_and_classifies_old_final(
+        self,
+    ) -> None:
+        course = {
+            **COURSE,
+            "files": [
+                {"id": 1, "display_name": "Lecture 12 Annotated.pdf"},
+                {"id": 2, "display_name": "Lecture 12 Unannotated.pdf"},
+                {"id": 3, "display_name": "Final Exam SP24.pdf"},
+            ],
+            "inaccessible_files": {"8": 403},
+        }
+        snapshot = {"courses": [course]}
+        full = canvas_data.course_overview(snapshot, course, NOW)
+        compact = canvas_data.course_overview(snapshot, course, NOW, detail="compact")
+        self.assertTrue(full["exams"][0]["practice"])
+        self.assertEqual(compact["lecture_count"], 1)
+        self.assertEqual(compact["lecture_file_count"], 2)
+        self.assertEqual(compact["coverage"]["inaccessible_file_links"], 1)
+        self.assertNotIn("videos", compact)
+
     def test_listing_filters_by_type(self) -> None:
         course = study_course()
         questions = canvas_data.course_files(
@@ -2162,6 +2330,73 @@ class ReviewRegressionTests(unittest.TestCase):
 
 
 class ScheduleTests(unittest.TestCase):
+    def test_sectioned_final_is_visible_but_only_applicable_date_reaches_calendar(
+        self,
+    ) -> None:
+        now = dt.datetime(2026, 12, 9, 16, tzinfo=dt.UTC)
+        course = {
+            **COURSE,
+            "course_code": "CS 400 010",
+            "assignment_groups": [],
+            "student_section_ids": [12],
+            "student_section_codes": ["001"],
+            "sections_complete": True,
+            "pages": [
+                {
+                    "url": "exams",
+                    "title": "Exams",
+                    "body": "<h2>Final Exam</h2>"
+                    "<p>Section 010: Thursday, December 10, 2026 at 7:30 p.m.</p>"
+                    "<p>Sections 001 and 002: Monday, December 14, 2026 at 5:05 p.m.</p>",
+                }
+            ],
+        }
+        snapshot = {"courses": [course]}
+        wrong, right = canvas_data.exam_schedule(snapshot, now, "101")["exams"]
+        self.assertEqual(wrong["applicable_sections"], ["010"])
+        self.assertIs(wrong["applies_to_student"], False)
+        self.assertEqual(right["applicable_sections"], ["001", "002"])
+        self.assertIs(right["applies_to_student"], True)
+        self.assertEqual(right["exam_type"], "final")
+        calendar = canvas_data.schedule(snapshot, now, 7, "101")
+        self.assertEqual([row["at"][:10] for row in calendar], ["2026-12-14"])
+
+    def test_section_room_rows_and_section_heading_apply_to_the_right_exam(
+        self,
+    ) -> None:
+        course = {
+            **COURSE,
+            "course_code": "CS 400 001",
+            "assignment_groups": [],
+            "pages": [
+                {
+                    "url": "exams",
+                    "title": "Exams",
+                    "body": "<p>Final Exam - Monday, December 14th: 5:05-7:05PM</p>"
+                    "<p>Bring pencils for the exam.</p>"
+                    "<p>Section 1 (morning): Room A</p><p>Section 2 (afternoon): Room B</p>"
+                    "<h2>Section 010 Students see below</h2>"
+                    "<p>Midterm - Thursday October 22nd during Lecture</p>"
+                    "<p>Final Exam - Thursday December 10th during Lecture</p>",
+                }
+            ],
+        }
+        now = dt.datetime(2026, 12, 9, 16, tzinfo=dt.UTC)
+        wrong, right = canvas_data.exam_schedule({"courses": [course]}, now, "101")[
+            "exams"
+        ]
+        self.assertEqual(
+            (wrong["date"], wrong["applicable_sections"], wrong["applies_to_student"]),
+            ("2026-12-10", ["010"], False),
+        )
+        self.assertEqual(
+            (right["date"], right["applicable_sections"], right["location"]),
+            ("2026-12-14", ["001", "002"], "Room A"),
+        )
+        self.assertEqual(
+            right["locations_by_section"], {"001": "Room A", "002": "Room B"}
+        )
+
     def test_exam_dates_in_text(self) -> None:
         course = {**COURSE, **TERM}
         found = canvas_data.exam_dates_in_text(
@@ -2608,6 +2843,23 @@ class SemanticTests(unittest.TestCase):
         course["videos"] = []
         canvas_semantic.build(data_dir, snapshot, self.model_dir)
         self.assertEqual(list((data_dir / "vectors" / "videos").glob("*.json")), [])
+
+    def test_caption_content_change_invalidates_semantic_index(self) -> None:
+        data_dir = self.root / "data"
+        path = data_dir / "videos/youtube-abcdefghijk.json"
+        path.parent.mkdir(parents=True)
+        record = {"caption": {"id": "en"}, "cues": [[0, 2000, "signal handler"]]}
+        path.write_text(json.dumps(record))
+        video = {"video_id": "youtube-abcdefghijk", "provider": "youtube"}
+        course = {**COURSE, "videos": [video], "files": []}
+        snapshot = {"courses": [course]}
+        canvas_semantic.build(data_dir, snapshot, self.model_dir)
+        record["cues"] = [[0, 2000, "orbital electron"]]
+        path.write_text(json.dumps(record))
+        self.assertEqual(canvas_semantic.build(data_dir, snapshot, self.model_dir), 1)
+        index = canvas_semantic.Index(data_dir, self.model_dir)
+        [(_, hit)] = index.search("orbital", {101}, 5)
+        self.assertEqual(hit["excerpt"], "orbital electron")
 
     def test_model_with_another_digest_is_refused(self) -> None:
         canvas_semantic.FILES = {"tokenizer.json": "0" * 64}
