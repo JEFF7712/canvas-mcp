@@ -2331,6 +2331,34 @@ class ReviewRegressionTests(unittest.TestCase):
 
 
 class ScheduleTests(unittest.TestCase):
+    def test_exam_room_notification_and_demo_table_do_not_create_exams(self) -> None:
+        course = {
+            **COURSE,
+            "assignment_groups": [],
+            "syllabus_html": "",
+            "pages": [
+                {
+                    "url": "notice",
+                    "title": "Exam 3 notice",
+                    "body": (
+                        "<p>An email containing your assigned exam room was sent on Thursday, Dec. 10.</p>"
+                        "<p>Final Exam (Thursday, Dec. 17, 2026, 5:05 PM – 7:05 PM). Room: Science Hall 1125.</p>"
+                    ),
+                },
+                {
+                    "url": "project",
+                    "title": "Demo booking",
+                    "body": (
+                        "<p>Midterm Exam 2: Thursday, Nov. 5.</p><p>Demo bonus points</p><p>12/10</p>"
+                    ),
+                },
+            ],
+        }
+        now = dt.datetime(2026, 12, 8, 18, tzinfo=dt.UTC)
+        [final] = canvas_data.exam_schedule({"courses": [course]}, now, "101")["exams"]
+        self.assertEqual(final["date"], "2026-12-17")
+        self.assertEqual(final["location"], "Science Hall 1125")
+
     def test_sectioned_final_is_visible_but_only_applicable_date_reaches_calendar(
         self,
     ) -> None:
@@ -2572,6 +2600,96 @@ class StudyGuideTests(unittest.TestCase):
         self.assertEqual(recording["start"], "0:10")
         self.assertEqual([h["file_id"] for h in topic["practice"]], [105])
         self.assertEqual([h["file_id"] for h in guide["historical_practice"]], [105])
+
+    def test_prose_scope_topics_and_exclusions_on_exam_information_page(self) -> None:
+        course = {
+            **COURSE,
+            "assignment_groups": [],
+            "syllabus_html": "",
+            "pages": [
+                {
+                    "url": "final-exam-information",
+                    "title": "Final exam information",
+                    "body": (
+                        "<p>The final exam is on December 12, 2026, Room: Biochem 1125.</p>"
+                        "<p>The exam will be cumulative but emphasizes Sections 7.1–7.2 and 8.1–8.4.</p>"
+                        "<p>Here are the new concepts you should study:</p>"
+                        "<ul><li>Convolution of independent variables</li><li>Exchangeability</li>"
+                        "<li>Covariance and correlation</li><li>Indicator methods</li></ul>"
+                        "<p>Conditional distributions will not be relevant.</p>"
+                    ),
+                }
+            ],
+        }
+        now = dt.datetime(2026, 12, 8, 12, tzinfo=dt.UTC)
+        guide = canvas_study.exam_study_guide({"courses": [course]}, course, now)
+        statements = guide["instructor_scope"]["statements"]
+        self.assertEqual(guide["instructor_scope"]["status"], "stated")
+        self.assertEqual(
+            [item["role"] for item in statements],
+            ["overview", "exclusion", "topic", "topic", "topic", "topic"],
+        )
+        self.assertEqual(
+            {item["source"]["page"] for item in statements}, {"final-exam-information"}
+        )
+        self.assertEqual(
+            [group["text"] for group in guide["topics"]],
+            [
+                "Convolution of independent variables",
+                "Exchangeability",
+                "Covariance and correlation",
+            ],
+        )
+
+    def test_uses_separate_numbered_final_topics_page_and_lists_review_packet(
+        self,
+    ) -> None:
+        course = {
+            **COURSE,
+            "assignment_groups": [],
+            "syllabus_html": "",
+            "pages": [
+                {
+                    "url": "notice",
+                    "title": "Exam 3 notice",
+                    "body": "<p>Final exam December 17, 2026.</p>",
+                },
+                {
+                    "url": "exam-3-topics",
+                    "title": "Exam 3 Topics",
+                    "body": (
+                        "<p>The final exam is cumulative. There is a greater focus on new material (60–70%).</p>"
+                        "<p>The new topics are given below.</p><h3>IA-32 x86 Assembly</h3>"
+                        "<ul><li>Register addressing</li><li>Data movement</li></ul>"
+                        "<p>See the slides for examples.</p><h3>Ch 7: Linking</h3>"
+                    ),
+                },
+                {
+                    "url": "old-topics",
+                    "title": "Exam 1 Topics",
+                    "body": ("<p>The first midterm covers earlier material.</p>"),
+                },
+            ],
+            "files": [
+                {"id": 31, "display_name": "final_review.pdf"},
+                {"id": 32, "display_name": "final_review_solutions.pdf"},
+            ],
+        }
+        now = dt.datetime(2026, 12, 8, 12, tzinfo=dt.UTC)
+        guide = canvas_study.exam_study_guide({"courses": [course]}, course, now)
+        self.assertEqual(guide["instructor_scope"]["status"], "stated")
+        self.assertEqual(
+            {row["source"]["page"] for row in guide["instructor_scope"]["statements"]},
+            {"exam-3-topics"},
+        )
+        topics = {
+            row["text"]
+            for row in guide["instructor_scope"]["statements"]
+            if row["role"] == "topic"
+        }
+        self.assertTrue({"IA-32 x86 Assembly", "Ch 7: Linking"} <= topics)
+        self.assertEqual([page["file_id"] for page in guide["review_materials"]], [31])
+        self.assertEqual(guide["historical_practice"], [])
 
     def test_without_stated_scope_keeps_user_topic_separate(self) -> None:
         course = {
