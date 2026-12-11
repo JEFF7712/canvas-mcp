@@ -132,13 +132,14 @@ retries an update.
 
 Call `get_course_overview` with `detail=exam_prep` to select the next
 applicable upcoming exam. Pass its title or ISO date as `exam` to select
-another exam. The guide quotes scope stated in the sources with citations.
-If the sources don't state scope, the guide says so. Pass up to three
+another exam. The guide cites instructor-stated scope, topic lists and
+explicit exclusions, including from a separate exam topics page when its
+exam is identifiable. If the sources don't state scope, the guide says so. Pass up to three
 `topics` to search for review and practice regardless of stated scope.
 
 Review matches cite PDF pages or recording timestamps. Historical exam
-papers are listed separately, and files classified as solutions are
-excluded. Coverage counts make missing files and transcripts visible.
+papers and exam review packets appear in separate lists. Files classified
+as solutions are excluded. Coverage counts make missing files and transcripts visible.
 
 ### Reading files
 
