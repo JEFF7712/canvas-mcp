@@ -532,10 +532,25 @@ class SyncTests(unittest.TestCase):
         self.addCleanup(canvas_pdf._modules.clear)
 
     def test_calendar_and_feedback_are_attached(self) -> None:
-        api, opener = client(self.routes())
+        routes = self.routes()
+        record = routes["/api/v1/courses/101/students/submissions"][0]
+        record["attachments"] = [
+            {"id": 12, "display_name": "essay.pdf", "url": "private-download"}
+        ]
+        record["submission_comments"][0]["attachments"] = [
+            {"id": 13, "url": "private-comment"}
+        ]
+        api, opener = client(routes)
         course = canvas_sync.Syncer(api, self.config, NOW).run(None)["courses"][0]
         self.assertEqual(course["calendar"][0]["title"], "Midterm 2")
         [homework] = course["assignment_groups"][0]["assignments"]
+        self.assertEqual(
+            homework["submission_attachments"],
+            [
+                {"id": 12, "display_name": "essay.pdf", "source": "submission"},
+                {"id": 13, "source": "comment"},
+            ],
+        )
         self.assertEqual(homework["feedback"]["comments"][0]["comment"], "Show units")
         self.assertEqual(homework["feedback"]["rubric"]["c1"]["points"], 4)
         feedback = next(
@@ -1761,6 +1776,36 @@ class PageImageTests(unittest.TestCase):
         self.assertEqual(result["structuredContent"]["images_sent"], 3)
         self.assertNotIn("truncated_after_page", files[0])
         self.assertEqual(files[1]["truncated_after_page"], 2)
+
+    def test_batch_continuation_and_fair_share(self):
+        result = self.call_tool(
+            "read_course_files",
+            files=[{"file_id": 3, "first_page": 2}, {"file_id": 3, "first_page": 2}],
+            max_images=2,
+        )
+        summary = result["structuredContent"]
+        self.assertEqual([r["truncated_after_page"] for r in summary["files"]], [2, 2])
+        self.assertEqual(
+            [r["first_page"] for r in summary["remaining_requests"]], [3, 3]
+        )
+        result = self.call_tool(
+            "read_course_files",
+            files=[{"file_id": 3, "first_page": 2, "last_page": 2}],
+            max_images=0,
+        )
+        summary = result["structuredContent"]
+        self.assertNotIn("truncated_after_page", summary["files"][0])
+        self.assertEqual(
+            summary["remaining_requests"],
+            [
+                {
+                    "file_id": 3,
+                    "first_page": 2,
+                    "last_page": 2,
+                    "reason": "image_budget_exhausted",
+                }
+            ],
+        )
 
     def transcriber(self, replies: list[Any]) -> tuple[Any, list[Any]]:
         """A transcriber whose endpoint answers from replies in order: a
