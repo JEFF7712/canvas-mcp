@@ -1,6 +1,6 @@
 # Release notes
 
-## 0.9 · In development
+## 0.9.0
 
 - Recognize supported percentage and minimum-cutoff tables. Move incomplete
   calculations into diagnostics and return per-target statuses.

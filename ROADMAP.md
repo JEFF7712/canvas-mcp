@@ -3,14 +3,14 @@
 The server gathers evidence and performs reproducible calculations. The
 agent combines that evidence with the student's goals, calendar and preferences.
 
-## 0.9 · Grading and retrieval precision
+## 0.9.0 · Grading and retrieval precision
 
-The development build recognizes percentage tables, separates partial
+This release recognizes percentage tables, separates partial
 projections, and links inferred exams across tools. Practice screening now
 uses numbered questions when available. Tutoring intent affects material
 ranking. Private PDF caching and structured-only responses are opt-in.
 
-Before release, verify the updated schemas through the client, confirm
+After upgrading, verify the updated schemas through the client, confirm
 private PDF handling with an authorized test account, and evaluate question
 boundaries on mixed-layout exams. Access-denied recordings need an authorized
 source of metadata or a mapping to an accessible recording.
