@@ -344,3 +344,194 @@ class AcademicQuestions(unittest.TestCase):
         self.text[3] = ["Changed"]
         with self.assertRaises(data.CanvasLookupError):
             navigate(after_block=proof["block_id"])
+
+    def test_percentage_cutoffs(self):
+        expected = {"A": 93, "AB": 88, "B": 80, "BC": 75, "C": 68, "D": 60}
+        bounds = ["100", "92.99", "87.99", "79.99", "74.99", "67.99"]
+        for sep in ["-", "–", "—", "−"]:
+            table = "\n".join(
+                f"{key}   {lo}% {sep} {hi}%"
+                for (key, lo), hi in zip(expected.items(), bounds, strict=True)
+            )
+            self.assertEqual(policy._cutoffs(table), expected)
+            self.assertFalse(policy._cutoffs(table.replace("79.99", "78.99")))
+            self.assertFalse(policy._cutoffs(table.split("\nD")[0]))
+        for symbol in ["≥", ">="]:
+            self.c["syllabus_html"] = (
+                "<table>"
+                + "".join(
+                    f"<tr><th>{key}</th><td>{symbol} {lo}%</td></tr>"
+                    for key, lo in expected.items()
+                )
+                + "</table>"
+            )
+            r = policy.extract(self.snap, self.c, self.server.file_text)
+            self.assertEqual(r["targets"]["value"], expected)
+        self.c["syllabus_html"] = ""
+        self.c["grading_policy"] = {"conflicts": []}
+        self.add(9, "Syllabus.pdf", "", "", table)
+        r = self.call("project_grade")
+        self.assertEqual(r["policy"]["targets"], expected)
+        self.assertEqual(r["policy"]["target_source"]["page_number"], 3)
+        self.assertEqual(
+            self.call("project_grade", targets={"A": 95})["policy"]["target_source"],
+            "caller",
+        )
+
+    def test_partial_results_are_diagnostic(self):
+        self.c["assignment_groups"] = [
+            group(
+                "Work",
+                [
+                    demo._assignment(1, "Paper", 100, None, 90, "graded"),
+                    demo._assignment(2, "Report", 100, None),
+                ],
+            )
+        ]
+        targets = {"A": 99, "B": 80, "D": 40}
+        r = self.call("project_grade", targets=targets)
+        self.assertEqual(
+            [t["status"] for t in r["target_results"]],
+            ["unreachable_under_assumptions", "attainable", "secured"],
+        )
+        self.c["pages"] = [FINAL]
+        r = self.call("project_grade", targets=targets)
+        self.assertIsNone(r["needed_average_on_remaining_percent"])
+        self.assertIsNone(r["needed_average_on_unscored_percent"])
+        self.assertEqual(
+            r["diagnostics"]["partial_model"]["needed_average_on_remaining_percent"][
+                "B"
+            ],
+            70,
+        )
+        self.assertTrue(
+            all(
+                t["status"] == "insufficient_data" and t["required_score"] is None
+                for t in r["target_results"]
+            )
+        )
+
+    def test_exam_identity_survives_an_earlier_event(self):
+        self.c["pages"] = [FINAL]
+        [event] = self.call("get_calendar")
+        event_id = event["event_id"]
+        self.assertEqual(self.call("get_briefing", days=7)["agenda"][0]["id"], event_id)
+        self.c["calendar"] = [
+            {"id": 33, "title": "Midterm", "start_at": "2026-12-09T12:00:00Z"}
+        ]
+        result = self.server.call(
+            "query_events",
+            {"courses": ["DEMO 101"], "ids": [33, event_id], "sort_by": "id"},
+        )[0]["_structured"]["result"]
+        self.assertEqual([e["id"] for e in result["rows"]], [33, event_id])
+        self.assertEqual(result["rows"][0]["event_id"], f"{self.c['id']}:calendar:33")
+        self.assertEqual(
+            self.call("get_exam_schedule")["exams"][-1]["event_id"], event_id
+        )
+
+    def test_display_blocks(self):
+        resources = importlib.import_module("canvas_resources")
+        rows = resources._blocks(
+            1,
+            1,
+            "transcription",
+            r"""$$ \text{Limit theorem} $$
+$$ M_X(t) $$
+$$ \rightarrow e^{t^2/2} $$
+\[ \prod M_i(t) \]
+Derivation of the result""",
+        )
+        self.assertEqual(
+            [x["kind"] for x in rows],
+            ["heading", "equation", "equation", "equation", "derivation"],
+        )
+        self.assertTrue(all(x["verify_with_image"] for x in rows))
+
+    def test_questions_on_same_page(self):
+        self.c["pages"] = [
+            {
+                **FINAL,
+                "body": FINAL["body"]
+                + "<p>Conditional distributions will not be relevant.</p>",
+            }
+        ]
+        self.add(
+            5,
+            "Final Exam F23.pdf",
+            "Question 1. Use convolution to find a conditional density.\nQuestion 2. Use convolution to find the sum of independent variables.\nQuestion 3. Find the minimum.",
+        )
+        guide = self.call(
+            "get_course_overview", detail="exam_prep", topics=["convolution"]
+        )
+        [hit] = guide["topics"][0]["practice"]
+        self.assertEqual(hit["question_number"], "2")
+        self.assertNotIn("conditional", hit["excerpt"])
+        self.assertNotIn("minimum", hit["excerpt"])
+
+    def test_intent_prefers_instruction_and_hides_solutions(self):
+        self.add(1, "Final exam solutions.pdf", "Covariance definition.")
+        self.add(2, "Lecture 3.pdf", "Understanding covariance.")
+        self.c["assignment_groups"] = [
+            group("Homework", [demo._assignment(12, "HW", 10, None)])
+        ]
+
+        def first(intent, **extra):
+            return self.call(
+                "get_assignment_materials",
+                assignment="12",
+                intent=intent,
+                focus="covariance",
+                **extra,
+            )["materials"]
+
+        self.assertEqual([x["file_id"] for x in first("learn")], [2])
+        self.assertEqual(first("verify")[0]["file_id"], 1)
+        self.assertEqual(first("verify", exclude_types=["solution"])[0]["file_id"], 2)
+        self.assertEqual(first("complete", prefer_types=["lecture"])[0]["file_id"], 2)
+
+    def test_coverage_gaps(self):
+        self.c["videos"] = [
+            {"captions_error": "LTI metadata unavailable (HTTP 403)"},
+            {"captions_error": "no captions published"},
+        ]
+        r = self.server.course_coverage(self.c)
+        self.assertEqual(
+            r["caption_gaps"], {"metadata_access_denied": 1, "unpublished": 1}
+        )
+        self.assertEqual(r["coverage_state"], "partial")
+
+    def test_server_content_mode(self):
+        self.server.structured_only = True
+        single = self.invoke("get_course_overview")
+        self.assertIn("structuredContent", single["content"][0]["text"])
+        both = self.invoke("get_course_overview", {"canvas/structuredOnly": False})
+        self.assertEqual(
+            json.loads(both["content"][0]["text"]), single["structuredContent"]
+        )
+
+    def test_convolution_by_method_without_the_term(self):
+        self.c["pages"] = [FINAL]
+        self.add(
+            8,
+            "Final Exam F23.pdf",
+            "5. Let X and Y be independent. Find the probability density function of X + Y.",
+            "6. Let X and Y be independent. Find the distribution of their minimum.",
+        )
+        r = self.call("get_course_overview", detail="exam_prep", topics=["convolution"])
+        [hit] = r["topics"][0]["practice"]
+        self.assertEqual((hit["page_number"], hit["question_number"]), (1, "5"))
+
+    def test_id_queries_report_relevant_errors(self):
+        self.c["errors"] = {"calendar": "HTTP 403", "assignments": "HTTP 503"}
+        r = self.server.call("query_assignments", {"ids": [800]})[0]["_structured"][
+            "result"
+        ]
+        self.assertEqual(r["errors"][str(self.c["id"])], {"assignments": "HTTP 503"})
+
+    def test_bibliography_without_heading(self):
+        self.assertTrue(
+            data.bibliography("A, X. (1999). Essay. B, Y. (2004). Another paper.")
+        )
+        self.assertFalse(
+            data.bibliography("Building on the findings of Jones (2002), we show ...")
+        )
