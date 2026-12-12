@@ -1,6 +1,6 @@
 # Release notes
 
-## 0.8.0 · Unreleased
+## 0.8.0
 
 - Added client manifest comparison and independent installed-server checks.
 - Cached supported syllabus policies with citations. Grade scenarios accept
