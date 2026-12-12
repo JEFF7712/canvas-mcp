@@ -1,0 +1,34 @@
+# Release notes
+
+## 0.7.0
+
+Eight new tools let an agent query selected fields, follow source links and
+open the supporting passage. See the [usage guide](README.md#composable-queries)
+for arguments, scope names and examples.
+
+- Added six scoped queries, resource relationships and document navigation.
+- Added assignment history for changed deadlines, access dates, points,
+  allowed attempts, titles, instructions and rubrics. Current submission
+  attempt numbers are cached when Canvas provides them.
+- Added deadline evidence to recent changes, assignment study materials and
+  a briefing with optional prioritization.
+- Restricted token-bearing requests to the configured HTTPS origin.
+  Sync refuses to merge accounts or sites when saved identities differ.
+  Failed downloads preserve the previous copy. Text extraction records
+  with a mismatched version are ignored.
+- Added stricter handling for malformed MCP requests. New composable tools
+  reject unsupported fields and filters.
+
+### Upgrade
+
+Install the updated package in both sync and MCP environments, restart them
+and refresh your client's tool list. Existing snapshots remain readable.
+Keep one data directory per site and user. If identity changes, the worker
+leaves the prior snapshot in place, so switch both processes to the new
+directory before serving another account.
+
+Existing scope names include their new tools automatically. Review the
+scope table before rolling out to a restricted deployment. No new tokens,
+database migration or additional runtime dependencies are required.
+History cannot reconstruct edits made before the saved baseline or changes
+that cancel out between polls. PDF text search is limited to indexed pages.
