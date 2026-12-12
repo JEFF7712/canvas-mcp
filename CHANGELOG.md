@@ -1,5 +1,16 @@
 # Release notes
 
+## 0.9 · In development
+
+- Recognize supported percentage and minimum-cutoff tables. Move incomplete
+  calculations into diagnostics and return per-target statuses.
+- Add material intent, question-level screening, better reference detection
+  and separate display equation blocks.
+- Share string event IDs and support mixed ID queries. Scope lookup errors
+  to relevant sources and report transcript gaps separately from sync health.
+- Support opt-in private submission PDF caching and server-wide structured
+  responses. Both options are off by default. Refresh client schemas on upgrade.
+
 ## 0.8.0
 
 - Added client manifest comparison and independent installed-server checks.

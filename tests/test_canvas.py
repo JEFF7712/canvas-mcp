@@ -547,8 +547,13 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(
             homework["submission_attachments"],
             [
-                {"id": 12, "display_name": "essay.pdf", "source": "submission"},
-                {"id": 13, "source": "comment"},
+                {
+                    "id": 12,
+                    "display_name": "essay.pdf",
+                    "source": "submission",
+                    "cached": False,
+                },
+                {"id": 13, "source": "comment", "cached": False},
             ],
         )
         self.assertEqual(homework["feedback"]["comments"][0]["comment"], "Show units")
@@ -557,6 +562,39 @@ class SyncTests(unittest.TestCase):
             r for r in opener.requests if "students/submissions" in r.full_url
         )
         self.assertIn("student_ids%5B%5D=self", feedback.full_url)
+
+    def test_private_submission_pdf_needs_grades_and_files(self):
+        routes = self.routes()
+        self.config.cache_submissions = True
+        entry = routes["/api/v1/courses/101/students/submissions"][0]
+        f = {
+            "id": 12345,
+            "display_name": "my.pdf",
+            "content-type": "application/pdf",
+            "url": "https://canvas.example.edu/files/12345/download?secret=hidden",
+        }
+        entry["submission_comments"][0]["attachments"] = [
+            f,
+            {**f, "id": 12346, "url": "https://other.example/files/12346/download"},
+        ]
+        routes["/files/12345/download"] = minimal_pdf("Private essay")
+        api, _ = client(routes)
+        snap = canvas_sync.Syncer(api, self.config, NOW).run(None)
+        self.assertNotIn("secret=hidden", json.dumps(snap))
+        c = snap["courses"][0]
+        self.assertNotIn(12345, [f["id"] for f in c["files"]])
+        metadata = c["assignment_groups"][0]["assignments"][0]["submission_attachments"]
+        self.assertEqual([r["cached"] for r in metadata], [True, False])
+        canvas_sync.write_json(self.config.data / "snapshot.json", snap)
+        restricted = canvas_mcp.Server(self.config.data, scopes={"files"})
+        with self.assertRaises(canvas_data.CanvasLookupError):
+            restricted.read_file(12345)
+        server = canvas_mcp.Server(
+            self.config.data, scopes={"grades", "files"}, deps=ROOT / "vendor"
+        )
+        result = server.call("read_course_file", {"file_id": 12345, "mode": "text"})
+        self.assertIn("Private essay", str(result))
+        self.assertTrue(result[0]["_structured"]["private_submission"])
 
     def test_cache_cannot_mix_accounts_or_sites(self) -> None:
         for previous in ({"profile": {"id": 99}}, {"base_url": "https://other.edu"}):

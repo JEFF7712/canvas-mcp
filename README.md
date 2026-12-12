@@ -83,7 +83,10 @@ and [roadmap](ROADMAP.md).
 By default, JSON results include a text copy for older clients. Clients that
 read `structuredContent` can pass `"_meta":{"canvas/structuredOnly":true}`
 alongside `name` and `arguments` in `tools/call` to replace that copy with a
-short pointer. File reads and multimodal responses retain their content.
+short pointer. A dedicated server can enable this behavior by default with
+`CANVAS_MCP_STRUCTURED_ONLY=1`. Clients can then explicitly pass false
+to restore the JSON copy. Confirm that the client consumes structured data
+before enabling this setting. File reads and multimodal responses retain their content.
 
 ### Check tool availability and coverage
 
@@ -98,7 +101,9 @@ repeat the check in a new session.
 Sync state describes the worker. Check snapshot age, source errors,
 inaccessible links, readable text, caption counts and index files separately.
 A null discovery flag means completeness is unknown. Index files may be
-stale or empty. Search responses include `search_diagnostics` alongside
+stale or empty. Each course reports `coverage_state` as partial when gaps are
+known and unknown otherwise. Read `limitations` and `caption_gaps` to
+distinguish inaccessible LTI metadata from unpublished captions. Search responses include `search_diagnostics` alongside
 `result`, with course coverage and any vocabulary expansion used.
 
 ### Model a grade scenario
@@ -122,7 +127,15 @@ If only the final remains in `variables`, the remaining average is the
 required final percentage. Check `bounds`, `score_assumptions`, `policy`
 and `unresolved_future_work` before interpreting a result.
 
-Sync recognizes a descending interval table for A, AB, B, BC, C, D and F,
+Read `target_results` for each cutoff's status and required percentage.
+`attainable`, `secured` and `unreachable_under_assumptions` describe the
+specified model. An unresolved exam or failed assignment sync means
+`insufficient_data`. Those partial calculations appear only in
+`diagnostics.partial_model`. A combined unscored average includes hidden
+grades, so it may differ from the score needed on future work alone.
+
+Sync recognizes descending grade intervals, complete A through D percentage
+tables with AB and BC, inclusive minimums such as `B ≥ 80%`,
 simple component percentages totaling 100, and equal-point best-of rules
 in supported syllabus formats. It skips stale files and reports conflicts
 between recognized policies. Inferred exam points, unmodeled scheduled
@@ -163,9 +176,20 @@ For example, ask `query_assignments` for open work across two demo courses.
   `requires_student_action` describe the original requirement.
 - Set `include_exams=true` in `query_events` for instructor dates. Select
   `date` and `primary_source` for exams without a known start time.
+  Use the string `event_id` from the briefing, calendar or exam schedule
+  in `query_events.ids`. Native Canvas event IDs still work as integers.
+  Inferred IDs use course, kind, date and sections, so a rescheduled
+  inferred exam can receive a different ID.
   `get_exam_schedule` accepts `all_sources=true` for corroborating sources.
 - Select `submission_attachments` for available submission and comment
-  metadata. The cache omits download URLs and private binaries.
+  metadata. With `CANVAS_CACHE_SUBMISSIONS=1` on the worker, an authorized
+  PDF from the current user's submissions or their comment threads can
+  have `cached=true`. Read it by ID with `read_course_file` using both
+  the `grades` and `files` scopes. Only same-origin Canvas download links
+  in supported formats are eligible. The cache discards signed URLs.
+  Private PDFs stay outside course search, navigation and indexing.
+  Treat the data volume and its backups as private. Disabling future
+  downloads does not immediately erase previously stored copies.
   `get_assignment` separates `instruction_criteria` extracted from explicit
   two-column tables from Canvas rubric entries.
 - Omit `courses` to use active academic courses. Pass explicit IDs as
@@ -227,6 +251,13 @@ include `solution_to`, `has_solution`, `completed_version_of` and
 `has_completed_version` with filename and shared page evidence.
 
 ### Find materials for an assignment
+
+Choose an `intent` for `get_assignment_materials`. The default `complete`
+prioritizes direct links. Use `learn` for lectures and notes, `practice`
+for exercises, `verify` for keys and `review` for summaries. Learn and
+practice exclude labeled solutions. Labels are heuristic and cannot
+guarantee that a document contains no answers. Adjust `prefer_types`,
+`exclude_types` or `include_related_problems` for finer control.
 
 Ask “Help me with HW5 in DEMO 101. Which notes explain torque?” The
 `get_assignment_materials` tool accepts these arguments in the demo.
@@ -351,8 +382,9 @@ applicable upcoming exam. Pass its title or ISO date as `exam` to select
 another exam. The guide cites instructor-stated scope, topic lists and
 explicit exclusions, including from a separate exam topics page when its
 exam is identifiable. If the sources don't state scope, the guide says so. Pass up to three
-`topics` to search for review and practice. The guide screens practice pages for
-recognized exclusions. Check instructor wording before relying on a match.
+`topics` to search for review and practice. The guide screens numbered questions for recognized
+exclusions and keeps subparts together. It falls back to page screening
+when numbering is unclear or text and transcription disagree. Check instructor wording before relying on a match.
 Historical papers can still contain questions outside the current scope.
 
 Review matches cite PDF pages or recording timestamps. Historical exam
@@ -508,6 +540,8 @@ issuer identification, so ChatGPT uses the per-connection one.
 | `CANVAS_MODEL` | `$CANVAS_DATA/models/potion-base-8M` | Embedding model, downloaded once and hash-checked |
 | `CANVAS_NTFY_URL`, `CANVAS_NTFY_TOKEN_FILE` | unset, `/ntfy/token` | ntfy topic URL and token; notifications are off without a URL |
 | `CANVAS_MCP_SCOPES` | all | Comma-separated tool groups to expose: `courses`, `coursework`, `grades`, `files`, `search`, `communication`, `inbox` (`canvas_status` is always on) |
+| `CANVAS_CACHE_SUBMISSIONS` | `0` | Opt in to private submission and comment PDF caching |
+| `CANVAS_MCP_STRUCTURED_ONLY` | `0` | Omit redundant JSON text for structured clients |
 | `CANVAS_MCP_FENCE` | `1` | `0` disables untrusted-content markers |
 | `CANVAS_LTI_VIDEO_MAP` | `$CANVAS_DATA/lti-videos.json` | Optional mapping from Canvas course IDs and LTI lookup UUIDs to authorized direct recording URLs |
 | `CANVAS_KALTURA_PARTNER` | `1660902` | Kaltura partner id for MediaSpace links (UW–Madison's); empty skips captions for links that do not name one |

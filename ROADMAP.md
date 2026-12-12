@@ -3,18 +3,24 @@
 The server gathers evidence and performs reproducible calculations. The
 agent combines that evidence with the student's goals, calendar and preferences.
 
+## 0.9 · Grading and retrieval precision
+
+The development build recognizes percentage tables, separates partial
+projections, and links inferred exams across tools. Practice screening now
+uses numbered questions when available. Tutoring intent affects material
+ranking. Private PDF caching and structured-only responses are opt-in.
+
+Before release, verify the updated schemas through the client, confirm
+private PDF handling with an authorized test account, and evaluate question
+boundaries on mixed-layout exams. Access-denied recordings need an authorized
+source of metadata or a mapping to an accessible recording.
+
 ## 0.8.0 · Reliability and integration
 
-The candidate connects grading policies, exam schedules, assignment status,
-search evidence and document navigation. The release gate is a fresh client
-session with every enabled tool visible. Compare the client inventory using
-`scripts/check_manifest.py` and run the sanitized regressions in
-`tests/test_v08.py` alongside the installed demo and PDF tests.
-
-Remaining work includes broader policy formats, rounding and extra credit,
-question-level scope checks, region coordinates for diagrams and permission
-checks for private submission downloads. Evaluate the vocabulary rules on
-held-out subjects before extending them or replacing the embedding model.
+The release connected grading policies, exam schedules, assignment status,
+search evidence and document navigation. The refreshed client exposed all
+40 tools in the follow-up review. Use `scripts/check_manifest.py` to compare
+inventories and run the sanitized regressions in `tests/test_v08.py`.
 
 ## 0.7.0 · Composable access
 
@@ -44,6 +50,16 @@ held-out subjects before extending them or replacing the embedding model.
    hidden grades and external tools before inferring attempt history.
 4. Extend graph coverage to embedded media, discussions and linked sections.
    Keep inferred similarity edges independently filterable from Canvas links.
+
+## Next · Academic evaluation
+
+- Build a private 50–100 question benchmark with expected facts and source
+  pages, forbidden suggestions, tool-call limits and serialized size budgets.
+  Reserve unseen courses and question formulations for release evaluation.
+- Connect cited definitions, equations, examples and assessment questions
+  through shared concepts. Record evidence before claiming a prerequisite.
+- Extend navigation to layout regions and subquestions. Keep manual review
+  for rounding, bonus points and unsupported grading scales.
 
 ## Later · Computation and scale
 
