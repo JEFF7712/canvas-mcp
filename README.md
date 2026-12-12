@@ -15,6 +15,9 @@ pip install git+https://github.com/JEFF7712/canvas-mcp
 canvas-mcp --demo            # stdio MCP server on a synthetic snapshot
 ```
 
+See the [0.7.0 release notes](CHANGELOG.md), [query guide](#composable-queries)
+and [roadmap](ROADMAP.md).
+
 ## What it does
 
 - **Syncs on a schedule** (default 30 minutes) with your personal Canvas API
@@ -59,6 +62,7 @@ canvas-mcp --demo            # stdio MCP server on a synthetic snapshot
 | `get_grades` | Scores per course or per assignment |
 | `project_grade` | Average needed on remaining work per letter cutoff |
 | `get_recent_announcements` | Announcements |
+| `get_briefing` | Ranked work, recent deadline changes, exams, overlapping events and sync gaps |
 | `get_recent_changes` | Pages, files, assignments, grades and announcements changed recently |
 | `get_course_modules` | Course structure, filterable by module or week |
 | `get_page`, `get_syllabus` | Page and syllabus text with resolved links |
@@ -69,6 +73,7 @@ canvas-mcp --demo            # stdio MCP server on a synthetic snapshot
 | `list_course_files`, `read_course_file`, `read_course_files` | Files with inferred types, read as page text, rendered page images, or the document itself; several at once with a shared image budget |
 | `read_video_transcript` | A lecture recording's captions with timestamps, whole or for a time range |
 | `search_course_materials` | Hybrid keyword + semantic search with page and timestamp citations, filterable by resource type and folder |
+| `get_assignment_materials` | Find course pages and files for a homework question, with excerpts and reasons |
 | `list_discussions`, `get_discussion` | Discussion topics and full reply threads |
 | `get_inbox`, `get_conversation` | Inbox conversations and messages (never marked read) |
 | `list_quizzes` | Classic quizzes with time limits, attempts used and remaining |
@@ -77,6 +82,151 @@ canvas-mcp --demo            # stdio MCP server on a synthetic snapshot
 
 Every result carries `synced_at` and is returned both as JSON text and as MCP
 `structuredContent`.
+
+### Composable queries
+
+Use these tools when an agent needs to choose fields, combine courses or
+apply its own ranking. The same arguments work across all six queries.
+
+| Tool | Scope | Default time field | Filters in `where` |
+| --- | --- | --- | --- |
+| `query_assignments` | coursework | `due_at` | state, completion, submission_platform, group, missing |
+| `query_submissions` | grades | `submitted_at` | state, workflow_state, late, missing, excused |
+| `query_events` | coursework | `start_at` | location, all_day |
+| `query_files` | files | `updated_at` | types, folder, content_type, cached |
+| `query_announcements` | communication | `posted_at` | author |
+| `query_assignment_history` | coursework | `at` | field |
+
+For example, ask `query_assignments` for open work across two demo courses.
+
+```json
+{
+  "courses": ["DEMO 101", "DEMO 202"],
+  "where": {"state": ["missing", "upcoming"]},
+  "fields": ["course_id", "id", "name", "due_at", "completion", "submission_platform"],
+  "sort_by": "due_at",
+  "limit": 10
+}
+```
+
+- Omit `courses` to use active academic courses. Pass explicit IDs as
+  strings to include archived courses. Use `ids` for a batch of numeric
+  resource IDs. Submissions and assignment history use assignment IDs.
+- `fields` controls returned columns. Discover allowed values in the tool
+  schema. Select `comments`, `attempt` and `rubric` in `query_submissions`
+  for latest feedback. Unsubmitted assignments can appear with null scores.
+  The query does not reconstruct prior attempts.
+- Each filter takes an array of exact values. Values within an array are
+  alternatives. Different filters must all match. File types match any label.
+  Unknown completion on external platforms warrants verification.
+- Use `since` (inclusive) and `before` (exclusive) with ISO timestamps.
+  Bare dates mean midnight UTC. `date_field` chooses the timestamp for
+  both the range and default ordering. Rows without dates sort last and
+  drop out of bounded ranges. Override with `sort_by` and `descending`.
+- Read `structuredContent.result.rows`, `total`, `next_offset` and
+  `errors`. Repeat with `offset` set to `next_offset` until it is null.
+  Pages default to 25 rows and accept up to 100. Pass the initial
+  `structuredContent.synced_at` as `snapshot_at` to reject a refreshed
+  snapshot. Time-sensitive states still use the current clock.
+- History covers due, lock and unlock dates, points, allowed attempts,
+  name, instructions and rubric. Time means first observed at sync.
+  For text and serialized rubric changes, `before` and `after` show up
+  to 480 characters around the first difference with zero-based start
+  and total length. Only fields present on both observations are compared.
+
+### Follow a source from an assignment to a page
+
+1. Call `get_resource_relations` in the `search` scope with
+   `{"course":"1","kind":"assignment","resource_id":"15"}`.
+   In the demo, HW5 links to the gear notes and shares a module with file
+   502. Use `relations` to select `links_to`, `linked_from`, `belongs_to`,
+   `contains` or `same_module`. To find backlinks, pass the returned
+   target's `kind` and `resource_id` and request `["linked_from"]`.
+   Resource IDs are strings. Pages use slugs and the syllabus uses
+   `"syllabus"`. Traversal uses cached Canvas anchors and module items
+   within one course. Missing targets are marked `unresolved`.
+2. Call `navigate_document` in the `files` scope with
+   `{"file_id":502,"phrase":"rotation into torque"}`.
+   Literal matching ignores case and collapses whitespace. The first
+   match on each page gets a surrounding excerpt. Transcription is
+   preferred when both sources match. Omit the phrase for previews,
+   optionally bounded by `first_page` and `last_page`.
+3. Use `read_course_file` with the file ID and both page bounds set
+   to the returned `page_number` to inspect that page.
+
+Both navigation tools accept the same pagination arguments as queries.
+For a cached PDF, `{"file_id":123,"view":"outline"}` lists authored PDF
+bookmarks with nesting depth and one-based destinations. A PDF may have
+no bookmarks. Page previews cover extracted and transcribed pages only.
+The sync worker extracts up to 400 pages per PDF.
+
+### Find materials for an assignment
+
+Ask “Help me with HW5 in DEMO 101. Which notes explain torque?” The
+`get_assignment_materials` tool accepts these arguments in the demo.
+
+```json
+{"course": "DEMO 101", "assignment": "HW5", "focus": "torque", "limit": 6}
+```
+
+The gear-ratio page is linked in HW5. Lecture 1 is in the same module
+and mentions torque on page 1. The `reasons` field distinguishes those
+relationships. To inspect the slide, call `read_course_file` with
+`{"file_id": 502, "first_page": 1, "last_page": 1}`.
+
+- Use a course and assignment ID or a distinctive name. Omit `focus` to
+  derive keywords from the assignment title and visible instructions.
+- Direct Canvas links rank first, followed by resources in the same
+  module and then other matches in that course. Nearby files or pages
+  within three module positions can appear without a text match.
+  Keyword matching works offline. An available semantic index adds
+  medium- and high-confidence suggestions.
+- Results include one best match per file or Canvas page, up to `limit`
+  (1–15, default 6). A page number requires evidence on that page.
+  Check transcriptions against the original scan. Same-module and
+  search matches are suggestions, not instructor recommendations.
+- The tool uses the `search` scope. It reads cached materials only,
+  including textbook excerpts if present in course files. It reports
+  unresolved Canvas file IDs and page slugs in `uncached_links`.
+  It does not visit external textbook sites.
+
+### Daily briefing
+
+Ask “What should I work on today, and do any meetings overlap?” Call
+`get_briefing` with `{"days": 1, "timezone": "America/Chicago"}`. The
+default window is seven calendar days including today (1–30 supported).
+Use `course` to focus on one course. By default the tool covers active
+academic courses. It belongs to the `coursework` scope. Set `prioritize`
+to false for `tasks` in source order without suggested actions.
+
+- `priorities` ranks missing and overdue work first, then deadlines within
+  24 hours, deadlines moved earlier, and remaining work in due order.
+  It includes work due earlier today, Canvas missing items and the latest
+  deadline change per open assignment observed in the last seven days,
+  even if the new date falls outside the window. Check `action` before
+  assuming work on an external platform is unfinished.
+- `agenda` lists calendar events and exams. Confirm times inferred from
+  syllabus text, which the parser interprets in Central time.
+  `conflicts` references agenda IDs and gives the overlapping interval.
+  All-day events, deadlines and events without end times do not block time.
+- Check `synced_at` and per-course `coverage` for gaps. Only cached Canvas
+  data is considered. Personal calendars are outside this view.
+
+### Tracking moved deadlines
+
+Ask “Which deadlines moved earlier this week?” In the demo, HW5 moved
+from three days away to tomorrow. `get_recent_changes` includes
+`deadline changed` events with `assignment_id`, `previous_due_at`,
+`due_at` and a source URL when available. A null date means the deadline
+was added or cleared. The event's `at` is the sync time when the change
+was observed. A generic assignment edit can also appear.
+
+The first observation of an assignment sets a baseline. A failed assignment
+fetch preserves it. Edits between polls that cancel each other out are
+invisible. Active courses retain 120 days of changes. Archived courses
+keep their last snapshot. Use one data directory per Canvas site and
+account. If the saved identity differs, sync stops and the existing
+snapshot remains readable.
 
 ### Untrusted course content
 

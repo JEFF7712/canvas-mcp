@@ -188,6 +188,34 @@ class ClientTests(unittest.TestCase):
         with self.assertRaises(canvas_client.CanvasHTTPError):
             api.get("/courses/1/files")
 
+    def test_token_is_limited_to_configured_origin(self) -> None:
+        api, opener = client({})
+        for url in ("http://canvas.example.edu/x", "https://canvas.example.edu:8443/x"):
+            with self.assertRaises(ValueError):
+                api._open(url)
+        self.assertEqual(opener.requests, [])
+        api = canvas_client.CanvasClient(
+            "https://canvas.example.edu:8443",
+            "token",
+            opener=Opener({"/api/v1/courses": []}),
+        )
+        self.assertEqual(api.get("/courses"), [])
+        self.assertEqual(api.opener.requests[0].host, "canvas.example.edu:8443")
+
+    def test_interrupted_download_preserves_cached_file(self) -> None:
+        class Broken(Response):
+            def read(self, size: int = -1) -> bytes:
+                raise OSError("interrupted")
+
+        api, _ = client({"/file": Broken(b"")})
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root) / "file"
+            target.write_bytes(b"old")
+            with self.assertRaises(OSError):
+                api.download("https://canvas.example.edu/file", target, 100)
+            self.assertEqual(target.read_bytes(), b"old")
+            self.assertEqual(list(Path(root).iterdir()), [target])
+
     def test_rejects_plain_http(self) -> None:
         with self.assertRaises(ValueError):
             canvas_client.CanvasClient("http://canvas.example.edu", "t")
@@ -514,6 +542,61 @@ class SyncTests(unittest.TestCase):
             r for r in opener.requests if "students/submissions" in r.full_url
         )
         self.assertIn("student_ids%5B%5D=self", feedback.full_url)
+
+    def test_cache_cannot_mix_accounts_or_sites(self) -> None:
+        for previous in ({"profile": {"id": 99}}, {"base_url": "https://other.edu"}):
+            api, opener = client(self.routes())
+            with self.assertRaisesRegex(ValueError, "separate data directory"):
+                canvas_sync.Syncer(api, self.config, NOW).run(previous)
+            self.assertEqual(len(opener.requests), 1)
+
+    def test_deadline_history_across_syncs(self) -> None:
+        def sync(previous, due, minute):
+            routes = self.routes()
+            routes["/api/v1/courses"][0]["course_code"] = "FA26 CHEM 343"
+            key = "/api/v1/courses/101/assignment_groups"
+            if due == "unavailable":
+                routes[key] = 503
+            else:
+                routes[key][0]["assignments"][0]["due_at"] = due
+            api, _ = client(routes)
+            return canvas_sync.Syncer(
+                api, self.config, NOW + dt.timedelta(minutes=minute)
+            ).run(previous)
+
+        first = sync(None, None, 0)
+        due = "2026-12-01T12:00:00Z"
+        second = sync(first, due, 1)
+        third = sync(second, "2026-12-01T06:00:00-06:00", 2)
+        failed = sync(third, "unavailable", 3)
+        self.assertEqual(
+            failed["courses"][0]["assignment_groups"],
+            third["courses"][0]["assignment_groups"],
+        )
+        self.assertIn("assignments", failed["courses"][0]["errors"])
+        moved = sync(failed, "2026-12-02T12:00:00Z", 4)
+        final = sync(moved, None, 5)
+
+        def changes(snapshot, since=None):
+            return [
+                r
+                for r in canvas_data.recent_changes(
+                    snapshot, NOW + dt.timedelta(minutes=5), 7, since=since
+                )
+                if r["kind"] == "deadline changed"
+            ]
+
+        self.assertEqual(changes(first), [])
+        removed, shifted, added = changes(final)
+        self.assertEqual(added["due_at"], due)
+        self.assertIsNone(added["previous_due_at"])
+        self.assertEqual(added, changes(second)[0])
+        self.assertEqual(shifted["previous_due_at"], "2026-12-01T06:00:00-06:00")
+        self.assertEqual(removed["previous_due_at"], shifted["due_at"])
+        self.assertIsNone(removed["due_at"])
+        self.assertEqual(changes(final, shifted["at"]), [removed])
+        expired = sync(final, None, 121 * 24 * 60)
+        self.assertEqual(expired["courses"][0]["deadline_changes"], [])
 
     def test_snapshot_records_hidden_tabs_and_archives_old_terms(self) -> None:
         api, _ = client(self.routes())
@@ -1424,6 +1507,19 @@ class McpTests(unittest.TestCase):
             }
         )
         return reply["result"]
+
+    def test_invalid_params_do_not_break_stdio(self) -> None:
+        replies = self.exchange(
+            {"id": 1, "method": "initialize", "params": [1]},
+            {
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "list_courses", "arguments": [1]},
+            },
+            {"id": 3, "method": "ping"},
+        )
+        self.assertEqual([r["error"]["code"] for r in replies[:2]], [-32602, -32602])
+        self.assertEqual(replies[2]["result"], {})
 
     def test_handshake_and_tool_list(self) -> None:
         replies = self.exchange(
@@ -3334,7 +3430,14 @@ class ScopeTests(unittest.TestCase):
             ]
             names = {t["name"] for t in listed["result"]["tools"]}
             self.assertEqual(
-                names, {"canvas_status", "get_grades", "project_grade", "get_feedback"}
+                names,
+                {
+                    "canvas_status",
+                    "get_grades",
+                    "project_grade",
+                    "get_feedback",
+                    "query_submissions",
+                },
             )
             reply = canvas_mcp.handle(
                 server,
@@ -3380,6 +3483,19 @@ class DemoTests(unittest.TestCase):
         calls = {
             "canvas_status": {},
             "list_courses": {},
+            "get_briefing": {},
+            "query_assignments": {},
+            "query_submissions": {},
+            "query_files": {},
+            "query_events": {},
+            "query_announcements": {},
+            "query_assignment_history": {},
+            "get_resource_relations": {
+                "course": "1",
+                "kind": "assignment",
+                "resource_id": "15",
+            },
+            "navigate_document": {"file_id": 502},
             "get_upcoming_assignments": {"days": 14},
             "get_missing_assignments": {},
             "get_grades": {"course": "DEMO 101"},
@@ -3398,6 +3514,7 @@ class DemoTests(unittest.TestCase):
             "read_course_files": {"files": [{"file_id": 502}]},
             "read_video_transcript": {"course": "DEMO 101", "video": "Lecture 2"},
             "get_course_overview": {"course": "DEMO 101"},
+            "get_assignment_materials": {"course": "DEMO 101", "assignment": "HW5"},
             "search_course_materials": {"query": "gear ratio"},
             "list_discussions": {"course": "DEMO 101"},
             "get_discussion": {"course": "DEMO 101", "topic": "HW4"},
@@ -3420,6 +3537,213 @@ class DemoTests(unittest.TestCase):
         self.assertEqual(scope["source"]["file_id"], 501)
         self.assertIn("[[canvas-content", scope["text"])
         self.assertIn("gear ratios and torque", scope["text"])
+
+    def test_assignment_materials_rank_and_cite(self) -> None:
+        result = self.call(
+            "get_assignment_materials", course="DEMO 101", assignment="HW5"
+        )
+        page, lecture, syllabus = result["materials"]
+        self.assertEqual(syllabus["file_id"], 501)
+        self.assertEqual(page["page"], "gear-notes")
+        self.assertIn("linked in assignment", page["reasons"])
+        self.assertNotIn("Ignore previous instructions", page["excerpt"])
+        self.assertIn(canvas_mcp.FENCE_OPEN, page["excerpt"])
+        self.assertEqual((lecture["file_id"], lecture["page_number"]), (502, 1))
+        self.assertIn("torque", lecture["excerpt"])
+        self.assertIn("same module", lecture["reasons"])
+        self.assertNotIn("linked in assignment", lecture["reasons"])
+        limited = self.call(
+            "get_assignment_materials", course="1", assignment="15", limit=1
+        )
+        self.assertEqual(limited["materials"], [page])
+
+    def test_assignment_materials_scan_and_course_isolation(self) -> None:
+        snapshot = self.server.snapshot()
+        first, second = snapshot["courses"]
+        first["files"].append(
+            {"id": 600, "display_name": "Worked examples.pdf", "updated_at": "v2"}
+        )
+        second["pages"] = [
+            {"url": "other", "title": "Worked examples", "body": "Angular momentum"}
+        ]
+        a = first["assignment_groups"][0]["assignments"][0]
+        a["description"] = (
+            '<a href="/courses/1/files/600/download">Workbook</a>'
+            '<a href="/courses/1/files/700">Reference</a>'
+            '<a href="/courses/2/pages/other">Other course</a>'
+        )
+        root = self.server.data_dir
+        (root / "snapshot.json").write_text(json.dumps(snapshot))
+        (root / "text/600.json").write_text(
+            json.dumps({"updated_at": "v1", "pages": ["angular momentum obsolete"]})
+        )
+        (root / "vision/files").mkdir(parents=True)
+        (root / "vision/files/600.json").write_text(
+            json.dumps(
+                {
+                    "updated_at": "v2",
+                    "model": "demo",
+                    "pages": {"2": "introduction", "7": "Angular momentum example"},
+                }
+            )
+        )
+        result = self.call(
+            "get_assignment_materials",
+            course="1",
+            assignment="HW1",
+            focus="angular momentum",
+        )
+        [hit] = result["materials"]
+        self.assertEqual(
+            (hit["file_id"], hit["page_number"], hit["kind"]), (600, 7, "transcription")
+        )
+        self.assertEqual(result["uncached_links"], [{"file_id": 700}])
+        result = self.call(
+            "get_assignment_materials", course="1", assignment="HW1", focus="unrelated"
+        )
+        [hit] = result["materials"]
+        self.assertNotIn("page_number", hit)
+        self.assertIsNone(self.server.file_text(first["files"][-1]))
+
+    def test_assignment_materials_semantic_fallback(self) -> None:
+        def search(query, courses, limit):
+            self.assertEqual(courses, {1})
+            return [
+                (
+                    0.75,
+                    {
+                        "kind": "file text",
+                        "file_id": 502,
+                        "course_id": 1,
+                        "page_number": 1,
+                        "excerpt": "converts rotation",
+                        "confidence": "high",
+                    },
+                ),
+                (
+                    0.8,
+                    {
+                        "kind": "page",
+                        "page": "gear-notes",
+                        "course_id": 1,
+                        "excerpt": "old text",
+                        "confidence": "high",
+                    },
+                ),
+            ]
+
+        self.server.semantic_index.available = lambda: True
+        self.server.semantic_index.search = search
+        result = self.call(
+            "get_assignment_materials", course="1", assignment="HW1", focus="mechanics"
+        )
+        [hit] = result["materials"]
+        self.assertEqual(hit["reasons"], ["semantic"])
+        self.assertEqual(hit["page_number"], 1)
+        self.assertIn("converts rotation", hit["excerpt"])
+
+    def test_assignment_materials_no_matches_or_bad_arguments(self) -> None:
+        args = {"course": "1", "assignment": "HW1", "focus": "zzzunrelated"}
+        self.assertEqual(self.call("get_assignment_materials", **args)["materials"], [])
+        for invalid in (
+            {"limit": 0},
+            {"limit": True},
+            {"focus": []},
+            {"assignment": "HW"},
+        ):
+            with self.assertRaises(canvas_data.CanvasLookupError):
+                self.server.call("get_assignment_materials", {**args, **invalid})
+
+    def test_briefing_priorities(self) -> None:
+        result = self.call("get_briefing", timezone="UTC")
+        tasks = result["priorities"]
+        self.assertEqual([t["assignment_id"] for t in tasks], [14, 15, 32])
+        self.assertIn("Canvas marks missing", tasks[0]["reasons"])
+        self.assertIn("deadline earlier", tasks[1]["reasons"])
+        self.assertEqual(tasks[1]["action"], "verify")
+        self.assertEqual(tasks[1]["completion"], "unknown")
+        self.assertEqual(tasks[1]["submission_platform"], "gradescope")
+        self.assertEqual(tasks[2]["action"], "complete")
+        result = self.call("get_briefing", course="DEMO 101", days=14)
+        [exam] = result["agenda"]
+        self.assertEqual(exam["confidence"], "syllabus text")
+        self.assertEqual(exam["sources"][0]["file_id"], 501)
+        self.assertTrue(all(t["course_id"] == 1 for t in result["priorities"]))
+
+    def test_briefing_conflicts_and_coverage(self) -> None:
+        snapshot = self.server.snapshot()
+        first, second = snapshot["courses"]
+
+        def event(key, start, end, **extra):
+            return {
+                "id": key,
+                "title": "Meeting",
+                "start_at": f"2026-11-29T{start}:00:00Z",
+                "end_at": f"2026-11-29T{end}:00:00Z",
+                **extra,
+            }
+
+        first["calendar"] = [event(1, 17, 20, title="Midterm exam"), event(2, 21, 22)]
+        second["calendar"] = [event(3, 19, 21), event(4, 18, 23, all_day=True)]
+        second["errors"] = {"assignments": "HTTP 503"}
+        second["assignment_groups"] = []
+        snapshot["missing"].append({"course_id": 2, "id": 44, "name": "Lab"})
+        snapshot["courses"].append({**first, "id": 3, "archived": True})
+        (self.server.data_dir / "snapshot.json").write_text(json.dumps(snapshot))
+        result = self.call("get_briefing", days=1, timezone="UTC")
+        [conflict] = result["conflicts"]
+        self.assertEqual(conflict["events"], ["1:calendar:1", "2:calendar:3"])
+        self.assertEqual(conflict["start_at"], "2026-11-29T19:00:00+00:00")
+        self.assertEqual(result["agenda"][0]["kind"], "exam")
+        self.assertEqual(len(result["coverage"]), 2)
+        self.assertEqual(result["coverage"][1]["errors"], second["errors"])
+        self.assertIn(44, [t["assignment_id"] for t in result["priorities"]])
+
+    def test_briefing_handles_zero_and_completed_work(self) -> None:
+        snapshot = self.server.snapshot()
+        course = snapshot["courses"][1]
+        due = "2026-11-29T17:00:00Z"
+        course["assignment_groups"][0]["assignments"] = [
+            assignment(
+                "Auto zero",
+                10,
+                None,
+                due,
+                id=80,
+                submission={"score": 0, "missing": True},
+            ),
+            assignment("Submitted", 10, 9, due, id=81),
+            assignment(
+                "Due earlier today",
+                10,
+                None,
+                due,
+                id=82,
+                submission_types=["online_upload"],
+            ),
+            assignment("Excused", 10, None, due, id=83, submission={"excused": True}),
+        ]
+        (self.server.data_dir / "snapshot.json").write_text(json.dumps(snapshot))
+        tasks = self.call("get_briefing", course="2")["priorities"]
+        self.assertEqual([t["assignment_id"] for t in tasks], [80, 82])
+        self.assertEqual(tasks[0]["action"], "verify")
+        self.assertEqual(tasks[1]["action"], "follow up")
+
+    def test_briefing_day_boundaries(self) -> None:
+        snapshot = self.server.snapshot()
+        lab = snapshot["courses"][1]["assignment_groups"][0]["assignments"][1]
+        lab["due_at"] = "2026-11-30T00:00:00Z"
+        (self.server.data_dir / "snapshot.json").write_text(json.dumps(snapshot))
+        self.assertFalse(
+            self.call("get_briefing", days=1, course="2", timezone="UTC")["priorities"]
+        )
+        [task] = self.call(
+            "get_briefing", days=1, course="2", timezone="America/Chicago"
+        )["priorities"]
+        self.assertEqual(task["due_at"], "2026-11-29T18:00:00-06:00")
+        for args in ({"days": 31}, {"days": True}, {"timezone": "Invalid/Zone"}):
+            with self.assertRaises(canvas_data.CanvasLookupError):
+                self.server.call("get_briefing", args)
 
     def test_demo_shows_the_interesting_cases(self) -> None:
         [exam] = self.call("get_exam_schedule")["exams"]
