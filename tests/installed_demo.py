@@ -25,6 +25,23 @@ def smoke():
         requests.append(
             {"method": "tools/call", "params": {"name": name, "arguments": args}}
         )
+    requests.append(
+        {
+            "method": "tools/call",
+            "params": {
+                "name": "project_grade",
+                "arguments": {
+                    "course": "DEMO 101",
+                    "group_scores": {"Homework": 95},
+                    "assignment_scores": {"Midterm": 80},
+                    "targets": {"B": 80},
+                },
+            },
+        }
+    )
+    requests.append(
+        {"method": "tools/call", "params": {"name": "canvas_status", "arguments": {}}}
+    )
     messages = "".join(
         json.dumps({"jsonrpc": "2.0", "id": i, **req}) + "\n"
         for i, req in enumerate(requests)
@@ -40,6 +57,8 @@ def smoke():
     replies = [json.loads(line)["result"] for line in proc.stdout.splitlines()]
     assert replies[0]["serverInfo"]["version"] == version("canvas-mcp")
     names = {tool["name"] for tool in replies[1]["tools"]}
+    assert len(names) == len(replies[1]["tools"])
+    assert names == set(replies[-1]["structuredContent"]["server"]["tools"])
     assert {
         "get_inbox",
         "query_submissions",
@@ -55,6 +74,9 @@ def smoke():
     assert rows(4)[0]["page_number"] == 1
     assert "rotation into torque" in str(replies[5]["content"])
     assert rows(6)[0]["field"] == "due_at"
+    scenario = replies[7]["structuredContent"]["result"]
+    assert scenario["needed_average_on_remaining_percent"]["B"] == 62.9
+    assert scenario["variables"] == ["Final exam"]
     print(f"Verified canvas-mcp {version('canvas-mcp')} with {len(names)} tools")
 
 

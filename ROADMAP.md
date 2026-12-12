@@ -3,6 +3,19 @@
 The server gathers evidence and performs reproducible calculations. The
 agent combines that evidence with the student's goals, calendar and preferences.
 
+## 0.8.0 · Reliability and integration
+
+The candidate connects grading policies, exam schedules, assignment status,
+search evidence and document navigation. The release gate is a fresh client
+session with every enabled tool visible. Compare the client inventory using
+`scripts/check_manifest.py` and run the sanitized regressions in
+`tests/test_v08.py` alongside the installed demo and PDF tests.
+
+Remaining work includes broader policy formats, rounding and extra credit,
+question-level scope checks, region coordinates for diagrams and permission
+checks for private submission downloads. Evaluate the vocabulary rules on
+held-out subjects before extending them or replacing the embedding model.
+
 ## 0.7.0 · Composable access
 
 - Six scoped queries share one contract for filters, projection, ordering,

@@ -1,5 +1,26 @@
 # Release notes
 
+## 0.8.0 · Unreleased
+
+- Added client manifest comparison and independent installed-server checks.
+- Cached supported syllabus policies with citations. Grade scenarios accept
+  assignment and group percentages and flag unresolved scheduled exams.
+- Separated original work requirements from current action. Added instructor
+  criteria, homework platform evidence and submission attachment metadata.
+- Preserved exam locations and primary sources across calendars and briefings.
+  Use `all_sources=true` on the exam schedule for full evidence.
+- Changed the overview default to compact. Request `detail=full` for all
+  resources. Grouped lecture variants and added evidence for file relations.
+- Added text block navigation, batch continuations, search diagnostics,
+  role-aware ranking, limited probability vocabulary expansion and practice
+  page screening for recognized exclusions.
+- Added optional structured-only JSON responses. Existing clients still get
+  text copies unless they opt in.
+
+Upgrade both processes and run a sync to populate policy and attachment
+metadata. Refresh client tool definitions and compare the visible inventory
+against `canvas_status.server.tools`. No new tool names or scopes are required.
+
 ## 0.7.0
 
 Eight new tools let an agent query selected fields, follow source links and

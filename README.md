@@ -15,7 +15,7 @@ pip install git+https://github.com/JEFF7712/canvas-mcp
 canvas-mcp --demo            # stdio MCP server on a synthetic snapshot
 ```
 
-See the [0.7.0 release notes](CHANGELOG.md), [query guide](#composable-queries)
+See the [release notes](CHANGELOG.md), [query guide](#composable-queries)
 and [roadmap](ROADMAP.md).
 
 ## What it does
@@ -69,7 +69,7 @@ and [roadmap](ROADMAP.md).
 | `get_assignment` | Instructions, rubric with your scores, feedback, submission status |
 | `get_feedback` | Recent instructor comments and rubric notes |
 | `get_exam_schedule`, `get_calendar` | Exams (from the calendar, assignments and syllabus text) and one timeline |
-| `get_course_overview` | Lectures, recordings, practice and solutions. Use `detail=compact` for a short summary or `detail=exam_prep` for a cited study guide. |
+| `get_course_overview` | Lectures, recordings, practice and solutions. Defaults to a compact summary. Use `detail=full` for the inventory or `detail=exam_prep` for a cited study guide. |
 | `list_course_files`, `read_course_file`, `read_course_files` | Files with inferred types, read as page text, rendered page images, or the document itself; several at once with a shared image budget |
 | `read_video_transcript` | A lecture recording's captions with timestamps, whole or for a time range |
 | `search_course_materials` | Hybrid keyword + semantic search with page and timestamp citations, filterable by resource type and folder |
@@ -80,8 +80,57 @@ and [roadmap](ROADMAP.md).
 | `get_todo`, `get_recent_activity` | Canvas's own To Do list and activity stream |
 | `get_course_staff`, `get_front_page` | Instructors and TAs; the course home page |
 
-Every result carries `synced_at` and is returned both as JSON text and as MCP
-`structuredContent`.
+By default, JSON results include a text copy for older clients. Clients that
+read `structuredContent` can pass `"_meta":{"canvas/structuredOnly":true}`
+alongside `name` and `arguments` in `tools/call` to replace that copy with a
+short pointer. File reads and multimodal responses retain their content.
+
+### Check tool availability and coverage
+
+Call `canvas_status` with `client_tools` set to the names the client actually
+exposes, stripped of its namespace. Check `manifest_comparison`. For an
+independent check, save `server.tools` and the client's names as two JSON
+arrays and run `python scripts/check_manifest.py advertised.json visible.json`.
+A mismatch exits with status 1. Use the same account, scopes and endpoint
+for both lists. Refresh the client registration after tool changes and
+repeat the check in a new session.
+
+Sync state describes the worker. Check snapshot age, source errors,
+inaccessible links, readable text, caption counts and index files separately.
+A null discovery flag means completeness is unknown. Index files may be
+stale or empty. Search responses include `search_diagnostics` alongside
+`result`, with course coverage and any vocabulary expansion used.
+
+### Model a grade scenario
+
+In the demo, fix the homework average and hidden midterm percentage
+with one `project_grade` call.
+
+```json
+{
+  "course": "DEMO 101",
+  "group_scores": {"Homework": 95},
+  "assignment_scores": {"Midterm": 80},
+  "targets": {"B": 80}
+}
+```
+
+With the demo weights, a B at 80% requires about 62.9% on the final.
+A group assumption replaces
+all its scores, including posted ones. Overlapping assumptions are rejected.
+If only the final remains in `variables`, the remaining average is the
+required final percentage. Check `bounds`, `score_assumptions`, `policy`
+and `unresolved_future_work` before interpreting a result.
+
+Sync recognizes a descending interval table for A, AB, B, BC, C, D and F,
+simple component percentages totaling 100, and equal-point best-of rules
+in supported syllabus formats. It skips stale files and reports conflicts
+between recognized policies. Inferred exam points, unmodeled scheduled
+exams, hidden scores or fallback cutoffs make the projection conditional.
+A null target carries no definitive letter prediction. Rounding and bonus
+rules still need manual review. Caller `targets` replace the cutoff scale.
+Supplying any of `group_weights`, `group_rules` or `future_work` switches
+the component model to Canvas plus the supplied overrides.
 
 ### Composable queries
 
@@ -90,9 +139,9 @@ apply its own ranking. The same arguments work across all six queries.
 
 | Tool | Scope | Default time field | Filters in `where` |
 | --- | --- | --- | --- |
-| `query_assignments` | coursework | `due_at` | state, completion, submission_platform, group, missing |
+| `query_assignments` | coursework | `due_at` | state, completion, submission_platform, group, missing, action_needed_now |
 | `query_submissions` | grades | `submitted_at` | state, workflow_state, late, missing, excused |
-| `query_events` | coursework | `start_at` | location, all_day |
+| `query_events` | coursework | `start_at` | location, all_day, kind |
 | `query_files` | files | `updated_at` | types, folder, content_type, cached |
 | `query_announcements` | communication | `posted_at` | author |
 | `query_assignment_history` | coursework | `at` | field |
@@ -109,6 +158,16 @@ For example, ask `query_assignments` for open work across two demo courses.
 }
 ```
 
+- Use `action_needed_now` for current work. Null means verify completion.
+  `assignment_requires_student_work` and its legacy alias
+  `requires_student_action` describe the original requirement.
+- Set `include_exams=true` in `query_events` for instructor dates. Select
+  `date` and `primary_source` for exams without a known start time.
+  `get_exam_schedule` accepts `all_sources=true` for corroborating sources.
+- Select `submission_attachments` for available submission and comment
+  metadata. The cache omits download URLs and private binaries.
+  `get_assignment` separates `instruction_criteria` extracted from explicit
+  two-column tables from Canvas rubric entries.
 - Omit `courses` to use active academic courses. Pass explicit IDs as
   strings to include archived courses. Use `ids` for a batch of numeric
   resource IDs. Submissions and assignment history use assignment IDs.
@@ -159,6 +218,13 @@ For a cached PDF, `{"file_id":123,"view":"outline"}` lists authored PDF
 bookmarks with nesting depth and one-based destinations. A PDF may have
 no bookmarks. Page previews cover extracted and transcribed pages only.
 The sync worker extracts up to 400 pages per PDF.
+
+Use `view=blocks` for text anchors with neighboring IDs and a suggested
+block kind. Pass `after_block` and `block_kind=example` for the next example.
+Anchors can change after extraction or transcription updates. Verify
+numbers, equations and diagrams against the page image. File relations
+include `solution_to`, `has_solution`, `completed_version_of` and
+`has_completed_version` with filename and shared page evidence.
 
 ### Find materials for an assignment
 
@@ -285,7 +351,9 @@ applicable upcoming exam. Pass its title or ISO date as `exam` to select
 another exam. The guide cites instructor-stated scope, topic lists and
 explicit exclusions, including from a separate exam topics page when its
 exam is identifiable. If the sources don't state scope, the guide says so. Pass up to three
-`topics` to search for review and practice regardless of stated scope.
+`topics` to search for review and practice. The guide screens practice pages for
+recognized exclusions. Check instructor wording before relying on a match.
+Historical papers can still contain questions outside the current scope.
 
 Review matches cite PDF pages or recording timestamps. Historical exam
 papers and exam review packets appear in separate lists. Files classified
@@ -309,12 +377,17 @@ at 2000 px); `truncated_after_page` says where to continue. Whether a remote
 client shows the images to its model depends on the client's support for MCP
 image content.
 
+Batch reads reserve image slots for later documents. Retry unfinished
+ranges using `remaining_requests` with each diagnostic `reason` removed.
+A transcription is a search aid. Use the rendered page for handwritten
+values, diagrams and equations.
+
 ### Lecture videos
 
 The worker collects the videos that course text links or embeds: MediaSpace
 links (`/media/<title>/<entry id>`), Kaltura player and KAF iframes, and
 YouTube. Each is listed once per course with where it was found, in
-`get_course_overview` (`videos`, oldest recording first) and `get_page`.
+`get_course_overview(detail="full")` (`videos`, oldest recording first) and `get_page`.
 
 Kaltura captions come from Kaltura's API under an anonymous widget session,
 the way its embedded player loads them: no Canvas token, login or browser.
