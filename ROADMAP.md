@@ -3,7 +3,7 @@
 The server gathers evidence and performs reproducible calculations. The
 agent combines that evidence with the student's goals, calendar and preferences.
 
-## 0.10 · Academic structure (in development)
+## 0.10.0 · Academic structure
 
 Exam questions, their parts and multi-page derivations are now addressable
 entities. Exam preparation pages through every stated topic, and a small
