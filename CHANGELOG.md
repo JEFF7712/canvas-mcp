@@ -1,5 +1,9 @@
 # Release notes
 
+## 0.10.1
+
+- Fix a possibly unbound variable that Pyright rejects in exam-prep citations.
+
 ## 0.10.0
 
 - Follow Redirect Tool sidebar tabs to pages nothing else links, such as
