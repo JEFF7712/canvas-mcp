@@ -3,6 +3,18 @@
 The server gathers evidence and performs reproducible calculations. The
 agent combines that evidence with the student's goals, calendar and preferences.
 
+## 0.10.0 · Academic structure
+
+Exam questions, their parts and multi-page derivations are now addressable
+entities. Exam preparation pages through every stated topic, and a small
+registry separates sample statistics and named methods from shared words.
+Redirect Tool tabs expose policy pages that hidden Pages tabs concealed.
+
+Still open: a concept graph linking definitions, equations and questions;
+solution pairing per `question_id`; and recordings whose LTI metadata is
+teacher-only. A student token cannot resolve those embeds, and a sessionless
+launch requires NetID sign-in, so they need `lti-videos.json` mappings.
+
 ## 0.9.0 · Grading and retrieval precision
 
 This release recognizes percentage tables, separates partial

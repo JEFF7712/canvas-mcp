@@ -753,6 +753,48 @@ class SyncTests(unittest.TestCase):
         self.assertNotIn("/api/v1/courses/202/pages/elsewhere", fetched)
         self.assertEqual(canvas_data.find_page(course, "schedule")["title"], "Schedule")
 
+    def test_redirect_tabs_lead_to_pages_nothing_else_links(self) -> None:
+        routes = self.routes()
+        routes["/api/v1/courses/101/pages"] = 404
+        routes["/api/v1/courses/101/tabs"] = [
+            {"id": "home", "type": "internal", "label": "Home"},
+            {
+                "id": "context_external_tool_9",
+                "type": "external",
+                "label": "Policies and Grading",
+            },
+            {"id": "context_external_tool_8", "type": "external", "label": "Piazza"},
+        ]
+        routes["/api/v1/courses/101/external_tools/9"] = {
+            "url": "https://www.edu-apps.org/redirect",
+            "custom_fields": {
+                "url": "https://canvas.example.edu/courses/101/pages/policies-and-grading"
+            },
+        }
+        routes["/api/v1/courses/101/external_tools/8"] = {"url": "https://piazza.com"}
+        routes["/api/v1/courses/101/pages/policies-and-grading"] = {
+            "url": "policies-and-grading",
+            "title": "Policies And Grading",
+            "body": "<p>Grade Thresholds</p>",
+        }
+        api, _ = client(routes)
+        course = canvas_sync.Syncer(api, self.config, NOW).run(None)["courses"][0]
+        self.assertEqual(
+            course["navigation"],
+            [
+                {
+                    "tab_id": "context_external_tool_9",
+                    "label": "Policies and Grading",
+                    "url": "https://canvas.example.edu/courses/101/pages/"
+                    "policies-and-grading",
+                }
+            ],
+        )
+        page = canvas_data.find_page(course, "Policies and Grading")
+        self.assertEqual(
+            (page["url"], page["source"]), ("policies-and-grading", "linked")
+        )
+
     def test_page_links_name_this_course_only(self) -> None:
         markup = (
             '<a href="https://canvas.example.edu/courses/528761/pages/Lecture-Notes#w14">'
@@ -1632,7 +1674,10 @@ class McpTests(unittest.TestCase):
             result["structuredContent"]["returned_pages"],
             [
                 {"page_number": 2, "text": canvas_mcp.fence("two", "text")},
-                {"page_number": 3, "text": canvas_mcp.fence("three", "text")},
+                {
+                    "page_number": 3,
+                    "text": f"{canvas_mcp.FENCE_SHORT}\nthree\n{canvas_mcp.FENCE_CLOSE}",
+                },
             ],
         )
         for first, last in ((99, 100), (4, 2), (0, 1), (2, 4)):
@@ -2819,6 +2864,22 @@ class StudyGuideTests(unittest.TestCase):
                 "Covariance and correlation",
             ],
         )
+        self.assertEqual(
+            guide["topic_coverage"],
+            {
+                "total_topics": 4,
+                "topic_offset": 0,
+                "topics_processed": 3,
+                "remaining_topics": 1,
+                "next_topic_offset": 3,
+            },
+        )
+        rest = canvas_study.exam_study_guide(
+            {"courses": [course]}, course, now, topic_offset=3
+        )
+        self.assertEqual([g["text"] for g in rest["topics"]], ["Indicator methods"])
+        self.assertIsNone(rest["topic_coverage"]["next_topic_offset"])
+        self.assertEqual(rest["topic_coverage"]["remaining_topics"], 0)
 
     def test_uses_separate_numbered_final_topics_page_and_lists_review_packet(
         self,
@@ -3780,7 +3841,13 @@ class DemoTests(unittest.TestCase):
         self.assertEqual(result["agenda"][0]["kind"], "exam")
         self.assertEqual(len(result["coverage"]), 2)
         self.assertEqual(result["coverage"][1]["errors"], second["errors"])
-        self.assertIn(44, [t["assignment_id"] for t in result["priorities"]])
+        self.assertIn(44, [t.get("assignment_id") for t in result["priorities"]])
+        [exam] = [t for t in result["priorities"] if "event_id" in t]
+        self.assertEqual(exam["event_id"], "1:calendar:1")
+        self.assertEqual(exam["reasons"], ["exam within 24h"])
+        self.assertEqual(exam["action"], "prepare")
+        result = self.call("get_briefing", days=1, timezone="UTC", prioritize=False)
+        self.assertNotIn("event_id", json.dumps(result["tasks"]))
 
     def test_briefing_handles_zero_and_completed_work(self) -> None:
         snapshot = self.server.snapshot()

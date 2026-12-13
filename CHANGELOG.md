@@ -1,5 +1,24 @@
 # Release notes
 
+## 0.10.0
+
+- Follow Redirect Tool sidebar tabs to pages nothing else links, such as
+  CS 400's "Policies and Grading". Read grading policy from pages titled
+  with syllabus, grading or policies.
+- Group exam questions across pages with lettered parts (`view=questions`,
+  `question_id`). Group multi-equation derivations as parent blocks and
+  split typed PDF text at section titles.
+- Page through every instructor-stated exam topic with `topic_offset` and
+  `topic_coverage`. Match named statistics and methods by their notation,
+  not shared words.
+- Report `secured` targets in conditional projections. Add exams within
+  three days to briefing priorities. Limit ID lookup errors to the courses
+  involved. Explain the content fence once per response.
+
+Upgrade both processes and run a sync to discover sidebar pages and refresh
+policies. Refresh client schemas for `topic_offset` and `view=questions`.
+Exam priorities have `event_id` instead of `assignment_id`.
+
 ## 0.9.0
 
 - Recognize supported percentage and minimum-cutoff tables. Move incomplete

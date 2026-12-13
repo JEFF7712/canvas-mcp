@@ -125,7 +125,9 @@ class ComposableTests(unittest.TestCase):
         )["rows"]
         self.assertEqual(row["attempt"], 2)
         self.assertEqual(row["rubric"][0]["earned"], 2)
-        self.assertIn(mcp.FENCE_OPEN, row["comments"][0]["comment"])
+        self.assertTrue(
+            row["comments"][0]["comment"].startswith((mcp.FENCE_OPEN, mcp.FENCE_SHORT))
+        )
         self.server = mcp.Server(self.root, scopes={"coursework"})
         self.assertTrue(self.invoke("query_submissions")["isError"])
         self.assertTrue(self.invoke("query_assignments", fields=["score"])["isError"])

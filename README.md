@@ -129,15 +129,18 @@ and `unresolved_future_work` before interpreting a result.
 
 Read `target_results` for each cutoff's status and required percentage.
 `attainable`, `secured` and `unreachable_under_assumptions` describe the
-specified model. An unresolved exam or failed assignment sync means
-`insufficient_data`. Those partial calculations appear only in
+specified model, including conditional ones: a cutoff below the modeled
+minimum is `secured` even when `projection_complete` is false. An
+unresolved exam or failed assignment sync means `insufficient_data`. Those partial calculations appear only in
 `diagnostics.partial_model`. A combined unscored average includes hidden
 grades, so it may differ from the score needed on future work alone.
 
 Sync recognizes descending grade intervals, complete A through D percentage
 tables with AB and BC, inclusive minimums such as `B ≥ 80%`,
 simple component percentages totaling 100, and equal-point best-of rules
-in supported syllabus formats. It skips stale files and reports conflicts
+in supported syllabus formats. Sources are the syllabus, files named like a
+syllabus and pages titled with syllabus, grading or policies, including
+pages reached only from a Redirect Tool sidebar tab. It skips stale files and reports conflicts
 between recognized policies. Inferred exam points, unmodeled scheduled
 exams, hidden scores or fallback cutoffs make the projection conditional.
 A null target carries no definitive letter prediction. Rounding and bonus
@@ -243,6 +246,16 @@ bookmarks with nesting depth and one-based destinations. A PDF may have
 no bookmarks. Page previews cover extracted and transcribed pages only.
 The sync worker extracts up to 400 pages per PDF.
 
+`{"file_id":123,"view":"questions"}` lists numbered questions as
+`question_id` entities (`"<file_id>:q2"`) with every page they span and
+their lettered parts with pages. A page without a question number
+continues the open question. In `view=blocks`, blocks carry the
+`question_id` they belong to, and runs of two or more equations with their
+short connecting lines carry a `parent` derivation. `block_kind=derivation`
+returns those derivations, which can span pages, with their `children`.
+Extracted PDF text also splits at section titles such as `GRADING POLICY`,
+`3. Late Work` or `Course Description`.
+
 Use `view=blocks` for text anchors with neighboring IDs and a suggested
 block kind. Pass `after_block` and `block_kind=example` for the next example.
 Anchors can change after extraction or transcription updates. Verify
@@ -296,8 +309,11 @@ Use `course` to focus on one course. By default the tool covers active
 academic courses. It belongs to the `coursework` scope. Set `prioritize`
 to false for `tasks` in source order without suggested actions.
 
-- `priorities` ranks missing and overdue work first, then deadlines within
-  24 hours, deadlines moved earlier, and remaining work in due order.
+- `priorities` ranks missing and overdue work first, then deadlines and
+  exams within 24 hours, deadlines moved earlier and exams within three
+  days, and remaining work in due order. Exam rows have `event_id` and
+  `action: "prepare"` instead of `assignment_id`, unless Canvas already
+  lists the exam as an assignment due that day.
   It includes work due earlier today, Canvas missing items and the latest
   deadline change per open assignment observed in the last seven days,
   even if the new date falls outside the window. Check `action` before
@@ -382,7 +398,16 @@ applicable upcoming exam. Pass its title or ISO date as `exam` to select
 another exam. The guide cites instructor-stated scope, topic lists and
 explicit exclusions, including from a separate exam topics page when its
 exam is identifiable. If the sources don't state scope, the guide says so. Pass up to three
-`topics` to search for review and practice. The guide screens numbered questions for recognized
+`topics` to search for review and practice. Without `topics`, each call
+searches three stated topics. `topic_coverage` reports `total_topics` and
+`remaining_topics`. Pass its `next_topic_offset` as `topic_offset` until it
+is null. Practice hits carry `question_id` and `question_pages`, and a
+continuation page cites the question it belongs to once.
+Topics that name a sample mean, sample variance, moment generating
+function, covariance, correlation, exchangeability, indicators or
+convolution only match questions showing that object, such as `S^2` or
+`\bar{X}` for sample statistics. `get_assignment_materials` applies the
+same check to a `focus` with `intent` practice or verify. The guide screens numbered questions for recognized
 exclusions and keeps subparts together. It falls back to page screening
 when numbering is unclear or text and transcription disagree. Check instructor wording before relying on a match.
 Historical papers can still contain questions outside the current scope.

@@ -345,6 +345,98 @@ class AcademicQuestions(unittest.TestCase):
         with self.assertRaises(data.CanvasLookupError):
             navigate(after_block=proof["block_id"])
 
+    def test_questions_span_pages_and_parts(self):
+        resources = importlib.import_module("canvas_resources")
+        self.add(
+            4,
+            "Final Exam S24.pdf",
+            "Name: ________ Show all work on every problem.",
+            "1. (8 points) Compute P(A).",
+            "2. (12 points) Let X and Y be independent.\n"
+            "(a) Derive the density of X + Y.\n(b) Show that it is symmetric.",
+            "(c) Now let X and Y be Exp(1). Find the density of X + Y.",
+            "3. Let U and V be uniform. Find the density of U + V.",
+            "(This page was intentionally left blank.) Page 6",
+        )
+
+        def navigate(**args):
+            return resources.navigate(
+                self.snap, {"file_id": 4, **args}, self.server.file_text, lambda _: None
+            )
+
+        found = navigate(view="questions")
+        self.assertEqual(found["question_count"], 3)
+        self.assertEqual(found["rows"][2]["pages"], [5])
+        second = found["rows"][1]
+        self.assertEqual(second["question_id"], "4:q2")
+        self.assertEqual(second["pages"], [3, 4])
+        self.assertEqual(
+            [(p["label"], p["page_number"]) for p in second["subquestions"]],
+            [("a", 3), ("b", 3), ("c", 4)],
+        )
+        blocks = navigate(view="blocks", first_page=4, last_page=4)["rows"]
+        self.assertEqual({b["question_id"] for b in blocks}, {"4:q2"})
+        self.assertNotIn("question_id", navigate(view="blocks", last_page=1)["rows"][0])
+        self.c["pages"] = [FINAL]
+        guide = self.call("get_course_overview", detail="exam_prep", topics=["density"])
+        practice = guide["topics"][0]["practice"]
+        self.assertEqual(
+            sorted((h["question_id"], tuple(h["question_pages"])) for h in practice),
+            [("4:q2", (3, 4)), ("4:q3", (5,))],
+        )
+
+    def test_typed_pdf_sections_become_blocks(self):
+        resources = importlib.import_module("canvas_resources")
+        rows = resources._blocks(
+            1,
+            3,
+            "extraction",
+            "Course Description\nThis course covers probability including random\n"
+            "variables and limit theorems.\nGRADING POLICY\nHomework 20%, exams 80%.\n"
+            "3. Late Work\nNo late homework.\n4. Find P(A)",
+        )
+        self.assertEqual(
+            [(r["kind"], r["text"][:14]) for r in rows],
+            [
+                ("heading", "Course Descrip"),
+                ("paragraph", "This course co"),
+                ("heading", "GRADING POLICY"),
+                ("paragraph", "Homework 20%, "),
+                ("heading", "3. Late Work"),
+                ("paragraph", "No late homewo"),
+                ("problem", "4. Find P(A)"),
+            ],
+        )
+
+    def test_derivations_group_equations_across_pages(self):
+        resources = importlib.import_module("canvas_resources")
+        self.add(
+            5,
+            "Lecture 20.pdf",
+            "$$ \\text{Binomial CLT} $$\n$$ M_n(t) = E[e^{tZ_n}] $$\n"
+            "Since the X_i are independent\n$$ M_n(t) = (M(t/\\sqrt{n}))^n $$",
+            "$$ \\rightarrow e^{t^2/2} $$\n$$ \\text{Topics} $$",
+        )
+
+        def navigate(**args):
+            return resources.navigate(
+                self.snap,
+                {"file_id": 5, "view": "blocks", **args},
+                self.server.file_text,
+                lambda _: None,
+            )["rows"]
+
+        [derivation] = navigate(block_kind="derivation")
+        self.assertEqual(derivation["pages"], [1, 2])
+        self.assertEqual(len(derivation["children"]), 4)
+        rows = navigate()
+        self.assertEqual(
+            [r.get("parent") == derivation["block_id"] for r in rows],
+            [False, True, True, True, True, False],
+        )
+        self.assertEqual(derivation["next_block"], rows[-1]["block_id"])
+        self.assertEqual(navigate(after_block=derivation["block_id"]), [rows[-1]])
+
     def test_percentage_cutoffs(self):
         expected = {"A": 93, "AB": 88, "B": 80, "BC": 75, "C": 68, "D": 60}
         bounds = ["100", "92.99", "87.99", "79.99", "74.99", "67.99"]
@@ -368,6 +460,20 @@ class AcademicQuestions(unittest.TestCase):
             r = policy.extract(self.snap, self.c, self.server.file_text)
             self.assertEqual(r["targets"]["value"], expected)
         self.c["syllabus_html"] = ""
+        self.c["pages"] = [
+            {
+                "url": "policies-and-grading",
+                "title": "Policies And Grading",
+                "body": "<h2>Grade Thresholds</h2><p>A >= 93%</p><p>AB >= 88%</p>"
+                "<p>B >= 80%</p><p>BC >= 75%</p><p>C >= 70%</p><p>D >= 60%</p>"
+                "<p>This audit may lead us to lower some of these thresholds.</p>",
+            }
+        ]
+        r = policy.extract(self.snap, self.c, self.server.file_text)
+        self.assertEqual(r["targets"]["value"]["C"], 70)
+        self.assertEqual(r["targets"]["source"]["page"], "policies-and-grading")
+        self.assertTrue(r["targets"]["may_lower"])
+        self.c["pages"] = []
         self.c["grading_policy"] = {"conflicts": []}
         self.add(9, "Syllabus.pdf", "", "", table)
         r = self.call("project_grade")
@@ -410,6 +516,22 @@ class AcademicQuestions(unittest.TestCase):
                 for t in r["target_results"]
             )
         )
+
+    def test_secured_targets_hold_in_conditional_models(self):
+        self.c["assignment_groups"] = [
+            group(
+                "Work",
+                [
+                    demo._assignment(1, "Paper", 100, None, 100, "graded"),
+                    demo._assignment(2, "Report", 40, None),
+                ],
+            )
+        ]
+        r = self.call("project_grade")
+        self.assertFalse(r["projection_complete"])
+        statuses = [t["status"] for t in r["target_results"]]
+        self.assertEqual(statuses[0], "attainable")
+        self.assertEqual(statuses[-1], "secured")
 
     def test_exam_identity_survives_an_earlier_event(self):
         self.c["pages"] = [FINAL]
@@ -489,6 +611,32 @@ Derivation of the result""",
         self.assertEqual(first("verify", exclude_types=["solution"])[0]["file_id"], 2)
         self.assertEqual(first("complete", prefer_types=["lecture"])[0]["file_id"], 2)
 
+    def test_practice_needs_the_named_statistic(self):
+        self.add(
+            1,
+            "Final exam F24.pdf",
+            "4. Find constants a and b so that aX + b has mean zero and variance one.",
+        )
+        self.add(
+            2,
+            "Final exam S23.pdf",
+            "3. Let X1, ..., Xn be iid with mean mu and variance sigma^2. "
+            "Find the mean and variance of the sample mean.",
+        )
+        self.c["assignment_groups"] = [
+            group("Homework", [demo._assignment(12, "HW11", 10, None)])
+        ]
+        rows = self.call(
+            "get_assignment_materials",
+            assignment="12",
+            intent="practice",
+            focus="sample mean and sample variance",
+        )["materials"]
+        self.assertEqual([x["file_id"] for x in rows], [2])
+        self.assertIn("shows sample mean", rows[0]["reasons"])
+        self.assertTrue(data.shows_math_object("sample variance", "E[S^2] = sigma^2"))
+        self.assertFalse(data.shows_math_object("sample variance", "Var(X) = 1"))
+
     def test_coverage_gaps(self):
         self.c["videos"] = [
             {"captions_error": "LTI metadata unavailable (HTTP 403)"},
@@ -499,6 +647,12 @@ Derivation of the result""",
             r["caption_gaps"], {"metadata_access_denied": 1, "unpublished": 1}
         )
         self.assertEqual(r["coverage_state"], "partial")
+
+    def test_only_the_first_fence_explains_itself(self):
+        out = mcp.fence({"rows": [{"excerpt": "one"}, {"excerpt": "two"}]})
+        first, second = (r["excerpt"] for r in out["rows"])
+        self.assertTrue(first.startswith(mcp.FENCE_OPEN))
+        self.assertEqual(second, f"{mcp.FENCE_SHORT}\ntwo\n{mcp.FENCE_CLOSE}")
 
     def test_server_content_mode(self):
         self.server.structured_only = True
@@ -527,6 +681,25 @@ Derivation of the result""",
             "result"
         ]
         self.assertEqual(r["errors"][str(self.c["id"])], {"assignments": "HTTP 503"})
+
+    def test_exact_event_lookups_skip_unrelated_course_errors(self):
+        self.c["pages"] = [FINAL]
+        other = self.snap["courses"][1]
+        other["errors"] = {"calendar": "HTTP 403"}
+        self.c["errors"] = {"pages": "HTTP 404"}
+        [event] = self.call("get_calendar")
+
+        def lookup(ids):
+            reply = self.server.call("query_events", {"ids": ids})
+            return reply[0]["_structured"]["result"]
+
+        r = lookup([event["event_id"]])
+        self.assertEqual(len(r["rows"]), 1)
+        self.assertEqual(r["errors"], {str(self.c["id"]): {"pages": "HTTP 404"}})
+        r = lookup([f"{other['id']}:exam:2026-12-20"])
+        self.assertEqual(r["errors"], {str(other["id"]): {"calendar": "HTTP 403"}})
+        r = lookup([999])
+        self.assertEqual(len(r["errors"]), 2)
 
     def test_bibliography_without_heading(self):
         self.assertTrue(
