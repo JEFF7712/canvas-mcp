@@ -3106,6 +3106,54 @@ class NotifyTests(unittest.TestCase):
         self.assertEqual([m["title"] for m in messages], ["CHEM 343 exam tomorrow"])
         self.assertEqual(messages[0]["priority"], "high")
 
+    def test_makeup_exams_are_not_announced_but_normal_exams_are(self) -> None:
+        def exam(title: str, kind: str) -> dict[str, Any]:
+            return {
+                "course": "FA26 CHEM 343 001",
+                "course_short": "CHEM 343",
+                "date": "2026-12-04",
+                "title": title,
+                "kind": kind,
+                "confidence": "canvas",
+            }
+
+        state: dict[str, Any] = {"initialized": True, "digest_date": "2026-11-30"}
+        messages, _ = canvas_notify.plan(
+            self.snapshot(),
+            dict(state),
+            self.MORNING,
+            [exam("Makeup Exam 3", "makeup exam"), exam("Exam 3", "exam")],
+        )
+        self.assertEqual([m["message"] for m in messages], ["2026-12-04: Exam 3"])
+        # Words near the exam made it a "makeup exam"; its own title says otherwise.
+        messages, _ = canvas_notify.plan(
+            self.snapshot(),
+            dict(state),
+            self.MORNING,
+            [exam("Final exam", "makeup exam")],
+        )
+        self.assertEqual([m["message"] for m in messages], ["2026-12-04: Final exam"])
+
+    def test_grade_bands_follow_the_course_syllabus_cutoffs(self) -> None:
+        state = {
+            "initialized": True,
+            "digest_date": "2026-11-30",
+            "missing": [],
+            "bands": {"101": "A"},
+        }
+        snapshot = self.snapshot(91.5)
+        policy = {"targets": {"value": {"A": 90.0, "AB": 85.0, "B": 80.0}}}
+        snapshot["courses"][0]["grading_policy"] = policy
+        messages, state = canvas_notify.plan(snapshot, state, self.MORNING, [])
+        self.assertEqual([m for m in messages if "->" in m["title"]], [])
+        self.assertEqual(state["bands"], {"101": "A"})
+        snapshot["courses"][0]["score"] = {"current_score": 89.0}
+        messages, _ = canvas_notify.plan(snapshot, state, self.MORNING, [])
+        self.assertEqual(
+            [m["title"] for m in messages if "->" in m["title"]],
+            ["CHEM 343: A -> AB"],
+        )
+
     def test_failed_delivery_stays_queued(self) -> None:
         sent: list[str] = []
         original = canvas_notify.publish
