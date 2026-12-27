@@ -3290,6 +3290,26 @@ class SemanticTests(unittest.TestCase):
             [d["file_id"] for d in info["also_in"]], [8 if info["file_id"] == 7 else 7]
         )
 
+    def test_same_titled_documents_from_different_courses_both_surface(self) -> None:
+        data_dir = self.root / "data"
+        data_dir.mkdir()
+        courses = [
+            {
+                **COURSE,
+                "id": cid,
+                "syllabus_html": f"<p>{text}</p>",
+                "files": [],
+                "pages": [],
+                "announcements": [],
+                "assignment_groups": [],
+            }
+            for cid, text in ((101, "orbital electron"), (102, "electron orbital"))
+        ]
+        canvas_semantic.build(data_dir, {"courses": courses}, self.model_dir)
+        index = canvas_semantic.Index(data_dir, self.model_dir)
+        hits = index.search("orbital", {101, 102}, 5)
+        self.assertEqual(sorted(info["course_id"] for _, info in hits), [101, 102])
+
     def test_video_captions_are_indexed_with_times(self) -> None:
         data_dir = self.root / "data"
         (data_dir / "videos").mkdir(parents=True)
