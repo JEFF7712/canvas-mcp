@@ -1,4 +1,5 @@
 import base64
+import contextlib
 import datetime as dt
 import fcntl
 import hashlib
@@ -1650,6 +1651,25 @@ class McpTests(unittest.TestCase):
             }
         )
         return reply["result"]
+
+    def test_unexpected_tool_failure_is_an_error_result_not_a_crash(self) -> None:
+        with contextlib.redirect_stderr(io.StringIO()) as log:
+            replies = self.exchange(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "project_grade",
+                        "arguments": {"course": "101", "targets": [90]},
+                    },
+                },
+                {"jsonrpc": "2.0", "id": 2, "method": "ping"},
+            )
+        self.assertTrue(replies[0]["result"]["isError"])
+        self.assertNotIn("Traceback", json.dumps(replies[0]))
+        self.assertIn("Traceback", log.getvalue())
+        self.assertEqual(replies[1]["result"], {})
 
     def test_invalid_params_do_not_break_stdio(self) -> None:
         replies = self.exchange(
