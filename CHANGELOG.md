@@ -1,5 +1,9 @@
 # Release notes
 
+## 0.10.3
+
+- Fix a sort key type that Pyright rejects in the calendar timeline.
+
 ## 0.10.2
 
 - Keep link URLs intact in page, assignment and syllabus text. Start an exam
