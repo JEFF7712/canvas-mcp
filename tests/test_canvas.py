@@ -1,4 +1,5 @@
 import base64
+import contextlib
 import datetime as dt
 import fcntl
 import hashlib
@@ -31,6 +32,7 @@ canvas_study: Any = importlib.import_module("canvas_study")
 canvas_sync: Any = importlib.import_module("canvas_sync")
 canvas_notify: Any = importlib.import_module("canvas_notify")
 canvas_pdf: Any = importlib.import_module("canvas_pdf")
+canvas_query: Any = importlib.import_module("canvas_query")
 canvas_semantic: Any = importlib.import_module("canvas_semantic")
 canvas_vision: Any = importlib.import_module("canvas_vision")
 canvas_kaltura: Any = importlib.import_module("canvas_kaltura")
@@ -408,6 +410,53 @@ class SyncTests(unittest.TestCase):
         self.assertTrue(all(r.method == "GET" for r in opener.requests))
         self.assertEqual(snapshot["todo"][0]["type"], "reviewing")
         self.assertEqual(snapshot["activity"][0]["title"], "Graded")
+
+    def test_failed_conversation_fetch_is_retried_and_keeps_cached_messages(
+        self,
+    ) -> None:
+        routes = self.routes()
+        routes["/api/v1/conversations/77"] = 503
+        api, _ = client(routes)
+        first = canvas_sync.Syncer(api, self.config, NOW).run(None)
+        self.assertEqual(first["inbox"][0]["messages"], [])
+        routes = self.routes()
+        api, opener = client(routes)
+        second = canvas_sync.Syncer(api, self.config, NOW).run(first)
+        self.assertEqual(second["inbox"][0]["messages"][0]["body"], "Granted")
+        routes["/api/v1/conversations"][0]["last_message_at"] = "2026-11-29T10:00:00Z"
+        routes["/api/v1/conversations/77"] = 503
+        api, _ = client(routes)
+        third = canvas_sync.Syncer(api, self.config, NOW).run(second)
+        self.assertEqual(third["inbox"][0]["messages"][0]["body"], "Granted")
+        routes["/api/v1/conversations/77"] = self.routes()["/api/v1/conversations/77"]
+        api, opener = client(routes)
+        canvas_sync.Syncer(api, self.config, NOW).run(third)
+        self.assertTrue(any("/conversations/77" in r.full_url for r in opener.requests))
+
+    def test_failed_discussion_view_is_retried_and_keeps_cached_replies(self) -> None:
+        routes = self.routes()
+        routes["/api/v1/courses/101/discussion_topics/55/view"] = 503
+        api, _ = client(routes)
+        first = canvas_sync.Syncer(api, self.config, NOW).run(None)
+        api, opener = client(self.routes())
+        second = canvas_sync.Syncer(api, self.config, NOW).run(first)
+        self.assertEqual(len(second["courses"][0]["discussions"][0]["entries"]), 2)
+        routes = self.routes()
+        routes["/api/v1/courses/101/discussion_topics"][0]["last_reply_at"] = (
+            "2026-11-29T10:00:00Z"
+        )
+        routes["/api/v1/courses/101/discussion_topics/55/view"] = 503
+        api, _ = client(routes)
+        third = canvas_sync.Syncer(api, self.config, NOW).run(second)
+        self.assertEqual(len(third["courses"][0]["discussions"][0]["entries"]), 2)
+        routes["/api/v1/courses/101/discussion_topics/55/view"] = self.routes()[
+            "/api/v1/courses/101/discussion_topics/55/view"
+        ]
+        api, opener = client(routes)
+        canvas_sync.Syncer(api, self.config, NOW).run(third)
+        self.assertTrue(
+            any("discussion_topics/55/view" in r.full_url for r in opener.requests)
+        )
 
     def test_account_endpoints_refused_are_recorded_not_fatal(self) -> None:
         routes = self.routes()
@@ -1602,6 +1651,25 @@ class McpTests(unittest.TestCase):
             }
         )
         return reply["result"]
+
+    def test_unexpected_tool_failure_is_an_error_result_not_a_crash(self) -> None:
+        with contextlib.redirect_stderr(io.StringIO()) as log:
+            replies = self.exchange(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "project_grade",
+                        "arguments": {"course": "101", "targets": [90]},
+                    },
+                },
+                {"jsonrpc": "2.0", "id": 2, "method": "ping"},
+            )
+        self.assertTrue(replies[0]["result"]["isError"])
+        self.assertNotIn("Traceback", json.dumps(replies[0]))
+        self.assertIn("Traceback", log.getvalue())
+        self.assertEqual(replies[1]["result"], {})
 
     def test_invalid_params_do_not_break_stdio(self) -> None:
         replies = self.exchange(
@@ -3058,6 +3126,54 @@ class NotifyTests(unittest.TestCase):
         self.assertEqual([m["title"] for m in messages], ["CHEM 343 exam tomorrow"])
         self.assertEqual(messages[0]["priority"], "high")
 
+    def test_makeup_exams_are_not_announced_but_normal_exams_are(self) -> None:
+        def exam(title: str, kind: str) -> dict[str, Any]:
+            return {
+                "course": "FA26 CHEM 343 001",
+                "course_short": "CHEM 343",
+                "date": "2026-12-04",
+                "title": title,
+                "kind": kind,
+                "confidence": "canvas",
+            }
+
+        state: dict[str, Any] = {"initialized": True, "digest_date": "2026-11-30"}
+        messages, _ = canvas_notify.plan(
+            self.snapshot(),
+            dict(state),
+            self.MORNING,
+            [exam("Makeup Exam 3", "makeup exam"), exam("Exam 3", "exam")],
+        )
+        self.assertEqual([m["message"] for m in messages], ["2026-12-04: Exam 3"])
+        # Words near the exam made it a "makeup exam"; its own title says otherwise.
+        messages, _ = canvas_notify.plan(
+            self.snapshot(),
+            dict(state),
+            self.MORNING,
+            [exam("Final exam", "makeup exam")],
+        )
+        self.assertEqual([m["message"] for m in messages], ["2026-12-04: Final exam"])
+
+    def test_grade_bands_follow_the_course_syllabus_cutoffs(self) -> None:
+        state = {
+            "initialized": True,
+            "digest_date": "2026-11-30",
+            "missing": [],
+            "bands": {"101": "A"},
+        }
+        snapshot = self.snapshot(91.5)
+        policy = {"targets": {"value": {"A": 90.0, "AB": 85.0, "B": 80.0}}}
+        snapshot["courses"][0]["grading_policy"] = policy
+        messages, state = canvas_notify.plan(snapshot, state, self.MORNING, [])
+        self.assertEqual([m for m in messages if "->" in m["title"]], [])
+        self.assertEqual(state["bands"], {"101": "A"})
+        snapshot["courses"][0]["score"] = {"current_score": 89.0}
+        messages, _ = canvas_notify.plan(snapshot, state, self.MORNING, [])
+        self.assertEqual(
+            [m["title"] for m in messages if "->" in m["title"]],
+            ["CHEM 343: A -> AB"],
+        )
+
     def test_failed_delivery_stays_queued(self) -> None:
         sent: list[str] = []
         original = canvas_notify.publish
@@ -3242,6 +3358,26 @@ class SemanticTests(unittest.TestCase):
         self.assertEqual(
             [d["file_id"] for d in info["also_in"]], [8 if info["file_id"] == 7 else 7]
         )
+
+    def test_same_titled_documents_from_different_courses_both_surface(self) -> None:
+        data_dir = self.root / "data"
+        data_dir.mkdir()
+        courses = [
+            {
+                **COURSE,
+                "id": cid,
+                "syllabus_html": f"<p>{text}</p>",
+                "files": [],
+                "pages": [],
+                "announcements": [],
+                "assignment_groups": [],
+            }
+            for cid, text in ((101, "orbital electron"), (102, "electron orbital"))
+        ]
+        canvas_semantic.build(data_dir, {"courses": courses}, self.model_dir)
+        index = canvas_semantic.Index(data_dir, self.model_dir)
+        hits = index.search("orbital", {101, 102}, 5)
+        self.assertEqual(sorted(info["course_id"] for _, info in hits), [101, 102])
 
     def test_video_captions_are_indexed_with_times(self) -> None:
         data_dir = self.root / "data"
@@ -4316,6 +4452,139 @@ class VideoTests(unittest.TestCase):
             fcntl.flock(held, fcntl.LOCK_EX)
             self.assertTrue(server.status()["sync_in_progress"])
             fcntl.flock(held, fcntl.LOCK_UN)
+
+
+class ReleaseRegressionTests(unittest.TestCase):
+    def syllabus(self, text: str) -> dict[str, Any]:
+        return {"courses": [{**COURSE, **TERM, "syllabus_html": text}]}
+
+    def test_link_urls_keep_their_query_text(self) -> None:
+        text = canvas_data.html_to_text(
+            '<a href="https://x.test/?a=1&amp;section=2&amp;region=4">Go</a> &amp;lt;'
+        )
+        self.assertEqual(text, "Go (https://x.test/?a=1&section=2&region=4) &lt;")
+
+    def test_exam_range_crossing_noon_starts_in_the_morning(self) -> None:
+        exams = canvas_data.exam_schedule(
+            self.syllabus(
+                "<p>Final exam: Dec 17, 10:05-12:05 PM</p>"
+                "<p>Midterm: Dec 10, 11:30-1:30 PM</p>"
+                "<p>Quiz exam: Dec 12, 7:25-9:25 PM</p>"
+            ),
+            NOW,
+        )["exams"]
+        spans = {
+            e["date"]: (e["start_at"][11:16], e["end_at"][11:16])
+            for e in exams
+            if e["end_at"]
+        }
+        self.assertEqual(spans["2026-12-17"], ("10:05", "12:05"))
+        self.assertEqual(spans["2026-12-10"], ("11:30", "13:30"))
+        self.assertEqual(spans["2026-12-12"], ("19:25", "21:25"))
+
+    def test_date_only_exam_is_in_a_date_range(self) -> None:
+        snapshot = self.syllabus("<p>Midterm: Dec 10</p>")
+        result = canvas_query.query(
+            "query_events",
+            {
+                "include_exams": True,
+                "since": "2026-12-09T00:00:00Z",
+                "before": "2026-12-12T00:00:00Z",
+            },
+            snapshot,
+            NOW,
+        )
+        self.assertEqual([r["date"] for r in result["rows"]], ["2026-12-10"])
+
+    def test_schedule_orders_central_and_utc_timestamps_by_instant(self) -> None:
+        course = {
+            **COURSE,
+            **TERM,
+            "syllabus_html": "<p>Final exam: Dec 10, 5:05 PM</p>",
+            "assignment_groups": [
+                {
+                    "name": "PS",
+                    "assignments": [
+                        assignment("PS1", 10, None, "2026-12-10T18:00:00Z")
+                    ],
+                }
+            ],
+        }
+        rows = canvas_data.schedule({"courses": [course]}, NOW, 30)
+        titles = [r["title"] for r in rows]
+        self.assertLess(
+            titles.index("PS1"), titles.index("Final exam: Dec 10, 5:05 PM")
+        )
+
+    def test_bonus_score_with_drop_rule_still_projects(self) -> None:
+        course = {
+            **COURSE,
+            "apply_group_weights": False,
+            "assignment_groups": [
+                {
+                    "name": "HW",
+                    "rules": {"drop_lowest": 1},
+                    "assignments": [
+                        assignment("A", 10, 9),
+                        assignment("B", 100, 105),
+                        assignment("C", 100, None, "2026-12-10T18:00:00Z"),
+                    ],
+                }
+            ],
+        }
+        result = canvas_data.project_grade(course, now=NOW)
+        self.assertIn("needed_average_on_remaining_percent", result)
+
+
+class YoutubeCaptionTests(unittest.TestCase):
+    def test_empty_caption_body_keeps_cached_cues_and_is_retried(self) -> None:
+        class Reply:
+            def __init__(self, payload: bytes) -> None:
+                self.payload = payload
+
+            def read(self) -> bytes:
+                return self.payload
+
+            def __enter__(self) -> Any:
+                return self
+
+            def __exit__(self, *_: object) -> None:
+                return None
+
+        track = {"baseUrl": "https://example.test/t", "languageCode": "en"}
+        player = json.dumps(
+            {
+                "captions": {
+                    "playerCaptionsTracklistRenderer": {"captionTracks": [track]}
+                }
+            }
+        ).encode()
+        timedtext = (
+            b'<timedtext format="3"><body><p t="0" d="1000">hi</p></body></timedtext>'
+        )
+        body = {"value": timedtext}
+
+        def opener(request: Any, timeout: float = 30) -> Reply:
+            if "youtubei" in request.full_url:
+                return Reply(player)
+            return Reply(body["value"])
+
+        with tempfile.TemporaryDirectory() as temporary:
+            video = {"video_id": "youtube-abcdefghijk", "provider": "youtube"}
+            first = canvas_youtube.Captions(
+                Path(temporary), canvas_youtube.Client(opener=opener), NOW
+            ).ensure(video)
+            assert first is not None
+            self.assertEqual(len(first["cues"]), 1)
+            body["value"] = b""
+            later = NOW + dt.timedelta(days=2)
+            second = canvas_youtube.Captions(
+                Path(temporary), canvas_youtube.Client(opener=opener), later
+            )
+            kept = second.ensure(video)
+            assert kept is not None
+            self.assertEqual(kept["cues"], first["cues"])
+            self.assertTrue(second.due(second.load("youtube-abcdefghijk")))
 
 
 if __name__ == "__main__":
