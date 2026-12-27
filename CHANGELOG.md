@@ -1,5 +1,19 @@
 # Release notes
 
+## 0.10.2
+
+- Keep link URLs intact in page, assignment and syllabus text. Start an exam
+  range such as `11:30-1:30 PM` in the morning, order the calendar timeline by
+  instant, and project grades when a drop rule discards a bonus score.
+- List date-only exams in `query_events` date ranges.
+- Retry a failed conversation, discussion or YouTube caption fetch on the next
+  sync and keep the cached content meanwhile.
+- Keep same-titled documents from different courses apart in semantic search.
+- Band grade alerts by the course's syllabus cutoffs and skip makeup exams in
+  reminders.
+- Answer an unexpected tool failure with an error result instead of ending the
+  server.
+
 ## 0.10.1
 
 - Fix a possibly unbound variable that Pyright rejects in exam-prep citations.
