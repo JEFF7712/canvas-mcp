@@ -31,6 +31,7 @@ canvas_study: Any = importlib.import_module("canvas_study")
 canvas_sync: Any = importlib.import_module("canvas_sync")
 canvas_notify: Any = importlib.import_module("canvas_notify")
 canvas_pdf: Any = importlib.import_module("canvas_pdf")
+canvas_query: Any = importlib.import_module("canvas_query")
 canvas_semantic: Any = importlib.import_module("canvas_semantic")
 canvas_vision: Any = importlib.import_module("canvas_vision")
 canvas_kaltura: Any = importlib.import_module("canvas_kaltura")
@@ -4383,6 +4384,88 @@ class VideoTests(unittest.TestCase):
             fcntl.flock(held, fcntl.LOCK_EX)
             self.assertTrue(server.status()["sync_in_progress"])
             fcntl.flock(held, fcntl.LOCK_UN)
+
+
+class ReleaseRegressionTests(unittest.TestCase):
+    def syllabus(self, text: str) -> dict[str, Any]:
+        return {"courses": [{**COURSE, **TERM, "syllabus_html": text}]}
+
+    def test_link_urls_keep_their_query_text(self) -> None:
+        text = canvas_data.html_to_text(
+            '<a href="https://x.test/?a=1&amp;section=2&amp;region=4">Go</a> &amp;lt;'
+        )
+        self.assertEqual(text, "Go (https://x.test/?a=1&section=2&region=4) &lt;")
+
+    def test_exam_range_crossing_noon_starts_in_the_morning(self) -> None:
+        exams = canvas_data.exam_schedule(
+            self.syllabus(
+                "<p>Final exam: Dec 17, 10:05-12:05 PM</p>"
+                "<p>Midterm: Dec 10, 11:30-1:30 PM</p>"
+                "<p>Quiz exam: Dec 12, 7:25-9:25 PM</p>"
+            ),
+            NOW,
+        )["exams"]
+        spans = {
+            e["date"]: (e["start_at"][11:16], e["end_at"][11:16])
+            for e in exams
+            if e["end_at"]
+        }
+        self.assertEqual(spans["2026-12-17"], ("10:05", "12:05"))
+        self.assertEqual(spans["2026-12-10"], ("11:30", "13:30"))
+        self.assertEqual(spans["2026-12-12"], ("19:25", "21:25"))
+
+    def test_date_only_exam_is_in_a_date_range(self) -> None:
+        snapshot = self.syllabus("<p>Midterm: Dec 10</p>")
+        result = canvas_query.query(
+            "query_events",
+            {
+                "include_exams": True,
+                "since": "2026-12-09T00:00:00Z",
+                "before": "2026-12-12T00:00:00Z",
+            },
+            snapshot,
+            NOW,
+        )
+        self.assertEqual([r["date"] for r in result["rows"]], ["2026-12-10"])
+
+    def test_schedule_orders_central_and_utc_timestamps_by_instant(self) -> None:
+        course = {
+            **COURSE,
+            **TERM,
+            "syllabus_html": "<p>Final exam: Dec 10, 5:05 PM</p>",
+            "assignment_groups": [
+                {
+                    "name": "PS",
+                    "assignments": [
+                        assignment("PS1", 10, None, "2026-12-10T18:00:00Z")
+                    ],
+                }
+            ],
+        }
+        rows = canvas_data.schedule({"courses": [course]}, NOW, 30)
+        titles = [r["title"] for r in rows]
+        self.assertLess(
+            titles.index("PS1"), titles.index("Final exam: Dec 10, 5:05 PM")
+        )
+
+    def test_bonus_score_with_drop_rule_still_projects(self) -> None:
+        course = {
+            **COURSE,
+            "apply_group_weights": False,
+            "assignment_groups": [
+                {
+                    "name": "HW",
+                    "rules": {"drop_lowest": 1},
+                    "assignments": [
+                        assignment("A", 10, 9),
+                        assignment("B", 100, 105),
+                        assignment("C", 100, None, "2026-12-10T18:00:00Z"),
+                    ],
+                }
+            ],
+        }
+        result = canvas_data.project_grade(course, now=NOW)
+        self.assertIn("needed_average_on_remaining_percent", result)
 
 
 class YoutubeCaptionTests(unittest.TestCase):
