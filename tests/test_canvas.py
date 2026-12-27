@@ -409,6 +409,55 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(snapshot["todo"][0]["type"], "reviewing")
         self.assertEqual(snapshot["activity"][0]["title"], "Graded")
 
+    def test_failed_conversation_fetch_is_retried_and_keeps_cached_messages(
+        self,
+    ) -> None:
+        routes = self.routes()
+        routes["/api/v1/conversations/77"] = 503
+        api, _ = client(routes)
+        first = canvas_sync.Syncer(api, self.config, NOW).run(None)
+        self.assertEqual(first["inbox"][0]["messages"], [])
+        routes = self.routes()
+        api, opener = client(routes)
+        second = canvas_sync.Syncer(api, self.config, NOW).run(first)
+        self.assertEqual(second["inbox"][0]["messages"][0]["body"], "Granted")
+        routes["/api/v1/conversations"][0]["last_message_at"] = "2026-11-29T10:00:00Z"
+        routes["/api/v1/conversations/77"] = 503
+        api, _ = client(routes)
+        third = canvas_sync.Syncer(api, self.config, NOW).run(second)
+        self.assertEqual(third["inbox"][0]["messages"][0]["body"], "Granted")
+        routes["/api/v1/conversations/77"] = self.routes()[
+            "/api/v1/conversations/77"
+        ]
+        api, opener = client(routes)
+        canvas_sync.Syncer(api, self.config, NOW).run(third)
+        self.assertTrue(any("/conversations/77" in r.full_url for r in opener.requests))
+
+    def test_failed_discussion_view_is_retried_and_keeps_cached_replies(self) -> None:
+        routes = self.routes()
+        routes["/api/v1/courses/101/discussion_topics/55/view"] = 503
+        api, _ = client(routes)
+        first = canvas_sync.Syncer(api, self.config, NOW).run(None)
+        api, opener = client(self.routes())
+        second = canvas_sync.Syncer(api, self.config, NOW).run(first)
+        self.assertEqual(len(second["courses"][0]["discussions"][0]["entries"]), 2)
+        routes = self.routes()
+        routes["/api/v1/courses/101/discussion_topics"][0]["last_reply_at"] = (
+            "2026-11-29T10:00:00Z"
+        )
+        routes["/api/v1/courses/101/discussion_topics/55/view"] = 503
+        api, _ = client(routes)
+        third = canvas_sync.Syncer(api, self.config, NOW).run(second)
+        self.assertEqual(len(third["courses"][0]["discussions"][0]["entries"]), 2)
+        routes["/api/v1/courses/101/discussion_topics/55/view"] = self.routes()[
+            "/api/v1/courses/101/discussion_topics/55/view"
+        ]
+        api, opener = client(routes)
+        canvas_sync.Syncer(api, self.config, NOW).run(third)
+        self.assertTrue(
+            any("discussion_topics/55/view" in r.full_url for r in opener.requests)
+        )
+
     def test_account_endpoints_refused_are_recorded_not_fatal(self) -> None:
         routes = self.routes()
         routes["/api/v1/conversations"] = 403
