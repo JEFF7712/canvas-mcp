@@ -426,9 +426,7 @@ class SyncTests(unittest.TestCase):
         api, _ = client(routes)
         third = canvas_sync.Syncer(api, self.config, NOW).run(second)
         self.assertEqual(third["inbox"][0]["messages"][0]["body"], "Granted")
-        routes["/api/v1/conversations/77"] = self.routes()[
-            "/api/v1/conversations/77"
-        ]
+        routes["/api/v1/conversations/77"] = self.routes()["/api/v1/conversations/77"]
         api, opener = client(routes)
         canvas_sync.Syncer(api, self.config, NOW).run(third)
         self.assertTrue(any("/conversations/77" in r.full_url for r in opener.requests))
@@ -4365,6 +4363,57 @@ class VideoTests(unittest.TestCase):
             fcntl.flock(held, fcntl.LOCK_EX)
             self.assertTrue(server.status()["sync_in_progress"])
             fcntl.flock(held, fcntl.LOCK_UN)
+
+
+class YoutubeCaptionTests(unittest.TestCase):
+    def test_empty_caption_body_keeps_cached_cues_and_is_retried(self) -> None:
+        class Reply:
+            def __init__(self, payload: bytes) -> None:
+                self.payload = payload
+
+            def read(self) -> bytes:
+                return self.payload
+
+            def __enter__(self) -> Any:
+                return self
+
+            def __exit__(self, *_: object) -> None:
+                return None
+
+        track = {"baseUrl": "https://example.test/t", "languageCode": "en"}
+        player = json.dumps(
+            {
+                "captions": {
+                    "playerCaptionsTracklistRenderer": {"captionTracks": [track]}
+                }
+            }
+        ).encode()
+        timedtext = (
+            b'<timedtext format="3"><body><p t="0" d="1000">hi</p></body></timedtext>'
+        )
+        body = {"value": timedtext}
+
+        def opener(request: Any, timeout: float = 30) -> Reply:
+            if "youtubei" in request.full_url:
+                return Reply(player)
+            return Reply(body["value"])
+
+        with tempfile.TemporaryDirectory() as temporary:
+            video = {"video_id": "youtube-abcdefghijk", "provider": "youtube"}
+            first = canvas_youtube.Captions(
+                Path(temporary), canvas_youtube.Client(opener=opener), NOW
+            ).ensure(video)
+            assert first is not None
+            self.assertEqual(len(first["cues"]), 1)
+            body["value"] = b""
+            later = NOW + dt.timedelta(days=2)
+            second = canvas_youtube.Captions(
+                Path(temporary), canvas_youtube.Client(opener=opener), later
+            )
+            kept = second.ensure(video)
+            assert kept is not None
+            self.assertEqual(kept["cues"], first["cues"])
+            self.assertTrue(second.due(second.load("youtube-abcdefghijk")))
 
 
 if __name__ == "__main__":
